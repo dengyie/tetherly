@@ -114,6 +114,8 @@ public struct VideoDisplayView: UIViewRepresentable {
         private var lastGeneration: UInt64 = 0
         private var lastWidth: UInt32 = 0
         private var lastHeight: UInt32 = 0
+        private var lastFormatWidth: Int32 = 0
+        private var lastFormatHeight: Int32 = 0
         private var cachedSPS: Data?
         private var cachedPPS: Data?
         private var formatDescription: CMVideoFormatDescription?
@@ -347,12 +349,23 @@ public struct VideoDisplayView: UIViewRepresentable {
                 paramsUpdated = true
             }
 
-            if paramsUpdated || formatDescription == nil {
-                rebuildFormatDescription()
+            if paramsUpdated && !accessUnit.hasIDRSlice {
+                awaitingIDR = true
             }
 
-            guard let formatDesc = formatDescription,
-                  accessUnit.hasVCLSlice,
+            if paramsUpdated || formatDescription == nil {
+                rebuildFormatDescription(expectedToken: expectedToken)
+            }
+
+            guard let formatDesc = formatDescription else {
+                awaitingIDR = true
+                if telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
+                    TetherlyBridge.requestKeyframe()
+                }
+                return
+            }
+
+            guard accessUnit.hasVCLSlice,
                   !accessUnit.sliceUnits.isEmpty else {
                 if !accessUnit.hasIDRSlice && telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
                     TetherlyBridge.requestKeyframe()
@@ -388,7 +401,8 @@ public struct VideoDisplayView: UIViewRepresentable {
             publishTelemetry(snap, force: !hadFirstFrame, expectedToken: expectedToken)
         }
 
-        private func rebuildFormatDescription() {
+        private func rebuildFormatDescription(expectedToken: UInt64) {
+            formatDescription = nil
             guard let sps = cachedSPS, let pps = cachedPPS else {
                 return
             }
@@ -417,8 +431,18 @@ public struct VideoDisplayView: UIViewRepresentable {
                 }
             }
 
-            if status == noErr, let newDesc {
-                formatDescription = newDesc
+            guard status == noErr, let newDesc else {
+                return
+            }
+            formatDescription = newDesc
+
+            let dims = CMVideoFormatDescriptionGetDimensions(newDesc)
+            let resolutionChanged = lastFormatWidth > 0 && lastFormatHeight > 0
+                && (lastFormatWidth != dims.width || lastFormatHeight != dims.height)
+            lastFormatWidth = dims.width
+            lastFormatHeight = dims.height
+            if resolutionChanged {
+                flushDisplayLayer(expectedToken: expectedToken)
             }
         }
 
@@ -584,6 +608,8 @@ public struct VideoDisplayView: UIViewRepresentable {
             }
             awaitingIDR = true
             formatDescription = nil
+            lastFormatWidth = 0
+            lastFormatHeight = 0
             cachedSPS = nil
             cachedPPS = nil
 

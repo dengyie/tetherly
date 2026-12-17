@@ -72,8 +72,10 @@ public enum RemoteKeyboardMapper {
     public static let vkRWin: UInt16 = 0x5C
     public static let vkApps: UInt16 = 0x5D
     public static let vkF1: UInt16 = 0x70
+    public static let vkF13: UInt16 = 0x7C
     public static let vkNumLock: UInt16 = 0x90
     public static let vkScroll: UInt16 = 0x91
+    public static let vkOem102: UInt16 = 0xE2
 
     private static let pressOrder: [RemoteKeyModifier] = [.ctrl, .alt, .shift, .win]
 
@@ -148,6 +150,10 @@ public enum RemoteKeyboardMapper {
         if raw >= 0x3A && raw <= 0x45 {
             return UInt16(0x70 + (raw - 0x3A))
         }
+        // HID F13..F24 (0x68..0x73) -> VK_F13..VK_F24 (0x7C..0x87)
+        if raw >= 0x68 && raw <= 0x73 {
+            return UInt16(vkF13 + UInt16(raw - 0x68))
+        }
         // Keypad 1..9 (0x59..0x61) -> VK_NUMPAD1..VK_NUMPAD9 (0x61..0x69)
         if raw >= 0x59 && raw <= 0x61 {
             return UInt16(0x61 + (raw - 0x59))
@@ -164,7 +170,7 @@ public enum RemoteKeyboardMapper {
         case 0x2E, 0x67: return 0xBB    // keyboardEqualSign, keypadEqualSign
         case 0x2F: return 0xDB          // keyboardOpenBracket
         case 0x30: return 0xDD          // keyboardCloseBracket
-        case 0x31: return 0xDC          // keyboardBackslash
+        case 0x31, 0x32: return 0xDC    // keyboardBackslash, keyboardNonUSPound (ISO #/~)
         case 0x33: return 0xBA          // keyboardSemicolon
         case 0x34: return 0xDE          // keyboardQuote
         case 0x35: return 0xC0          // keyboardGraveAccentAndTilde
@@ -192,6 +198,7 @@ public enum RemoteKeyboardMapper {
         case 0x57: return 0x6B          // keypadPlus
         case 0x62: return 0x60          // keypad0
         case 0x63: return 0x6E          // keypadPeriod
+        case 0x64: return vkOem102      // keyboardNonUSBackslash (ISO \|, VK_OEM_102)
         case 0x65: return vkApps        // keyboardApplication
         case 0xE0, 0xE4: return vkControl // left/right control
         case 0xE1, 0xE5: return vkShift   // left/right shift
@@ -232,6 +239,44 @@ public enum RemoteKeyboardMapper {
         for mod in pressOrder.reversed() where (mask & mod.rawValue) != 0 {
             running &= ~mod.rawValue
             steps.append(KeyEventStep(vk: mod.winVK, down: false, mods: running))
+        }
+        return steps
+    }
+
+    /// Releases all non-modifier keys before modifiers in reverse canonical order
+    /// so held chords never leak unmodified keys or leave modifiers stuck.
+    public static func releaseHeldKeysSequence<S: Sequence>(heldVKs: S) -> [KeyEventStep] where S.Element == UInt16 {
+        var nonModifiers: [UInt16] = []
+        var modifierSet = Set<UInt16>()
+        var activeMask: UInt8 = 0
+        for vk in heldVKs {
+            let bit = modBit(forVK: vk)
+            if bit != 0 {
+                modifierSet.insert(vk)
+                activeMask |= bit
+            } else if !nonModifiers.contains(vk) {
+                nonModifiers.append(vk)
+            }
+        }
+        nonModifiers.sort()
+
+        var steps: [KeyEventStep] = []
+        steps.reserveCapacity(nonModifiers.count + modifierSet.count)
+        for vk in nonModifiers {
+            steps.append(KeyEventStep(vk: vk, down: false, mods: activeMask))
+        }
+
+        var remainingModifiers = modifierSet
+        for mod in pressOrder.reversed() {
+            let candidates: [UInt16] = (mod == .win) ? [vkRWin, vkLWin] : [mod.winVK]
+            for vk in candidates where remainingModifiers.contains(vk) {
+                remainingModifiers.remove(vk)
+                let stillHasBit = remainingModifiers.contains { modBit(forVK: $0) == mod.rawValue }
+                if !stillHasBit {
+                    activeMask &= ~mod.rawValue
+                }
+                steps.append(KeyEventStep(vk: vk, down: false, mods: activeMask))
+            }
         }
         return steps
     }

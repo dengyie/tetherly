@@ -45,6 +45,7 @@ public struct RemoteDesktopView: View {
     @ObservedObject private var orientationController = OrientationController.shared
     @StateObject private var trackpad = TrackpadController()
     @StateObject private var audioPlayer = RemoteAudioPlayer()
+    @StateObject private var imeController = RemoteImeFieldController()
 
     @State private var selectedPreset: RemoteQualityPreset
     @State private var audioVolume: Float
@@ -58,6 +59,7 @@ public struct RemoteDesktopView: View {
     @State private var showBottomToolbar = true
     @State private var showTextBar = false
     @State private var showVirtualKeyboard = false
+    @State private var capsOn = false
     @State private var imeText = ""
     @State private var imeFocused = false
     @State private var hudBanner: String?
@@ -104,7 +106,7 @@ public struct RemoteDesktopView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if !showTextBar {
+            if !imeFocused {
                 HardwareKeyboardCaptureView(
                     getStickyModsMask: { currentStickyModsMask() },
                     onConsumeStickyModifiers: { releaseStickyModifiers() }
@@ -245,6 +247,7 @@ public struct RemoteDesktopView: View {
                     SimulatedPcKeyboardView(
                         stickyModsMask: currentStickyModsMask(),
                         isMacPeer: isMacPeer,
+                        capsOn: $capsOn,
                         onToggleModifier: { mod in toggleStickyModifier(mod) },
                         onTapKey: { vk, extraMods in sendCombo(vk: vk, extraMods: extraMods) },
                         onSendMacro: { vks in sendMacro(vks) },
@@ -279,6 +282,9 @@ public struct RemoteDesktopView: View {
         .persistentSystemOverlays(.hidden)
         .onChange(of: showTextBar) { isShown in
             imeFocused = isShown
+            if !isShown {
+                imeController.hasMarkedText = false
+            }
         }
         .onChange(of: bridge.rdState) { _ in
             syncAudioPlaybackState()
@@ -305,16 +311,10 @@ public struct RemoteDesktopView: View {
         .onChange(of: audioVolume) { newVolume in
             let clamped = RemoteDesktopSettingsNormalizer.clampVolume(newVolume)
             audioPlayer.volume = clamped
-            if clamped > 0 && audioPlayer.isMuted {
+            if clamped > 0 && audioPlayer.isMuted && sessionAudioEnabledAtStart {
                 audioPlayer.isMuted = false
-                if !bridge.rdAudioEnabled {
-                    bridge.setRdAudioEnabled(true)
-                }
             }
             persistSettings()
-        }
-        .onChange(of: bridge.rdAudioEnabled) { enabled in
-            audioPlayer.isMuted = !enabled
         }
         .onChange(of: orientationController.autoLandscapeOnRemoteDesktop) { _ in
             persistSettings()
@@ -443,15 +443,15 @@ public struct RemoteDesktopView: View {
             }
             .accessibilityLabel("切换触控模式")
 
-            // Audio mute/unmute & session capability toggle
+            // Instant local audio mute/unmute (never mutates persistent rdAudioEnabled capability)
             Button {
-                toggleRemoteAudio()
+                toggleLocalAudioMute()
             } label: {
-                let isMutedOrOff = audioPlayer.isMuted || !bridge.rdAudioEnabled
-                Image(systemName: isMutedOrOff ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                let localMuted = audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)
+                Image(systemName: localMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.subheadline)
             }
-            .accessibilityLabel((audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "开启桌面音频" : "静音桌面音频")
+            .accessibilityLabel((audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)) ? "取消本地静音" : "静音本地桌面音频")
 
             // Zoom pan/scroll lock chip + zoom reset when zoomed in
             if trackpad.zoomScale > 1.02 {
@@ -546,15 +546,24 @@ public struct RemoteDesktopView: View {
                 }
 
                 Button {
-                    toggleRemoteAudio()
+                    toggleLocalAudioMute()
                 } label: {
-                    let audioOn = bridge.rdAudioEnabled && !audioPlayer.isMuted
+                    let localMuted = audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)
+                    Label(
+                        localMuted ? "本地静音: 已静音（点击恢复）" : "本地静音: 播放中（点击静音）",
+                        systemImage: localMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                    )
+                }
+
+                Button {
+                    setRemoteAudioEnabled(!bridge.rdAudioEnabled)
+                } label: {
                     let pendingReconnect = isStreamSessionActive && bridge.rdAudioEnabled != sessionAudioEnabledAtStart
                     Label(
                         pendingReconnect
-                            ? "桌面音频: \(bridge.rdAudioEnabled ? "开" : "关") (重连后生效)"
-                            : "桌面音频: \(audioOn ? "开启" : "关闭")",
-                        systemImage: audioOn ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                            ? "远程桌面音频流 (重连生效): \(bridge.rdAudioEnabled ? "开" : "关") · 待重连"
+                            : "远程桌面音频流 (重连生效): \(bridge.rdAudioEnabled ? "开" : "关")",
+                        systemImage: bridge.rdAudioEnabled ? "checkmark.circle.fill" : "waveform.slash"
                     )
                 }
 
@@ -563,9 +572,10 @@ public struct RemoteDesktopView: View {
                         showVolumeControls.toggle()
                     }
                 } label: {
+                    let localMuted = audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)
                     Label(
                         "桌面音量: \(Int((audioVolume * 100).rounded()))%",
-                        systemImage: (audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "speaker.slash" : "speaker.wave.2"
+                        systemImage: localMuted ? "speaker.slash" : "speaker.wave.2"
                     )
                 }
 
@@ -679,14 +689,14 @@ public struct RemoteDesktopView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Button {
-                    toggleRemoteAudio()
+                    toggleLocalAudioMute()
                 } label: {
-                    let isMutedOrOff = audioPlayer.isMuted || !bridge.rdAudioEnabled
-                    Image(systemName: isMutedOrOff ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    let isMutedOrNoStream = audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)
+                    Image(systemName: isMutedOrNoStream ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.subheadline)
-                        .foregroundStyle(isMutedOrOff ? .orange : .white)
+                        .foregroundStyle(isMutedOrNoStream ? .orange : .white)
                 }
-                .accessibilityLabel((audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "开启桌面音频" : "静音桌面音频")
+                .accessibilityLabel((audioPlayer.isMuted || (isStreamSessionActive && !sessionAudioEnabledAtStart)) ? "取消本地静音" : "静音本地桌面音频")
 
                 Slider(
                     value: Binding(
@@ -719,7 +729,7 @@ public struct RemoteDesktopView: View {
                     get: { bridge.rdAudioEnabled },
                     set: { setRemoteAudioEnabled($0) }
                 )) {
-                    Text("远程桌面音频流")
+                    Text("远程桌面音频流 (重连生效)")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white)
                 }
@@ -753,26 +763,29 @@ public struct RemoteDesktopView: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func toggleRemoteAudio() {
-        let nextEnabled = !(bridge.rdAudioEnabled && !audioPlayer.isMuted)
-        setRemoteAudioEnabled(nextEnabled)
+    private func toggleLocalAudioMute() {
+        if isStreamSessionActive && !sessionAudioEnabledAtStart {
+            showHudBanner("当前会话未开启桌面音频流，请在菜单开启并重连")
+            return
+        }
+        audioPlayer.toggleMute()
+        showHudBanner(audioPlayer.isMuted ? "已本地静音桌面音频" : "已恢复桌面音频播放")
     }
 
     private func setRemoteAudioEnabled(_ enabled: Bool) {
         bridge.setRdAudioEnabled(enabled)
-        audioPlayer.isMuted = !enabled
         if isStreamSessionActive {
             if enabled != sessionAudioEnabledAtStart {
                 showHudBanner(
                     enabled
-                        ? "已开启桌面音频（需重连/重启会话以接收音频流）"
-                        : "已静音桌面音频（禁用音频流将在重连后生效）"
+                        ? "已开启远程桌面音频流（重连后生效）"
+                        : "已关闭远程桌面音频流（重连后生效）"
                 )
             } else {
-                showHudBanner(enabled ? "已开启桌面音频" : "已关闭桌面音频")
+                showHudBanner(enabled ? "已开启远程桌面音频流" : "已关闭远程桌面音频流")
             }
         } else {
-            showHudBanner(enabled ? "已开启桌面音频" : "已关闭桌面音频")
+            showHudBanner(enabled ? "已开启远程桌面音频流" : "已关闭远程桌面音频流")
         }
     }
 
@@ -783,7 +796,7 @@ public struct RemoteDesktopView: View {
         trackpad.naturalScroll = saved.naturalScroll
         audioVolume = saved.audioVolume
         audioPlayer.volume = saved.audioVolume
-        audioPlayer.isMuted = !bridge.rdAudioEnabled
+        audioPlayer.isMuted = false
         orientationController.autoLandscapeOnRemoteDesktop = saved.autoLandscape
         hasLoadedSettings = true
     }
@@ -814,6 +827,8 @@ public struct RemoteDesktopView: View {
         guard !didTeardownSession else { return }
         releaseAllHeldInputs()
         telemetry = StreamTelemetrySnapshot()
+        videoWidth = 0
+        videoHeight = 0
         sessionAudioEnabledAtStart = bridge.rdAudioEnabled
         rdSessionNonce &+= 1
         _ = bridge.startRemoteDesktop(preset: selectedPreset.rawValue)
@@ -880,7 +895,6 @@ public struct RemoteDesktopView: View {
             && sessionAudioEnabledAtStart
         if shouldPlay {
             audioPlayer.volume = audioVolume
-            audioPlayer.isMuted = !bridge.rdAudioEnabled
             audioPlayer.ensureStarted(sessionNonce: rdSessionNonce)
         } else {
             audioPlayer.stop()
@@ -907,6 +921,7 @@ public struct RemoteDesktopView: View {
         HStack(spacing: 8) {
             RemoteImeTextField(
                 placeholder: "输入中文 / 文本发送到桌面...",
+                controller: imeController,
                 text: $imeText,
                 isFocused: $imeFocused,
                 onSubmitText: {
@@ -931,14 +946,14 @@ public struct RemoteDesktopView: View {
             .padding(.vertical, 7)
             .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 10))
             .foregroundStyle(.white)
-            .disabled(imeText.isEmpty)
+            .disabled(imeText.isEmpty || imeController.hasMarkedText)
         }
         .padding(8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func submitImeText() {
-        guard !imeText.isEmpty else {
+        guard !imeController.isComposingMarkedText, !imeText.isEmpty else {
             imeFocused = true
             return
         }
@@ -956,6 +971,7 @@ public struct RemoteDesktopView: View {
             }
         }
         clearStickyModifierFlags()
+        imeController.clearFieldAfterSubmit()
         imeText = ""
         imeFocused = true
     }
@@ -1164,6 +1180,26 @@ public struct RemoteDesktopView: View {
     }
 }
 
+@MainActor
+private final class RemoteImeFieldController: ObservableObject {
+    weak var textField: BackspaceAwareImeTextField?
+    @Published var hasMarkedText = false
+
+    var isComposingMarkedText: Bool {
+        textField?.markedTextRange != nil || hasMarkedText
+    }
+
+    func clearFieldAfterSubmit() {
+        if let field = textField {
+            if field.markedTextRange != nil {
+                field.unmarkText()
+            }
+            field.text = ""
+        }
+        hasMarkedText = false
+    }
+}
+
 private final class BackspaceAwareImeTextField: UITextField {
     var onEmptyBackspace: (() -> Void)?
 
@@ -1179,6 +1215,7 @@ private final class BackspaceAwareImeTextField: UITextField {
 
 private struct RemoteImeTextField: UIViewRepresentable {
     let placeholder: String
+    @ObservedObject var controller: RemoteImeFieldController
     @Binding var text: String
     @Binding var isFocused: Bool
     let onSubmitText: () -> Void
@@ -1186,7 +1223,7 @@ private struct RemoteImeTextField: UIViewRepresentable {
     let onEmptyBackspace: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(self)
+        Coordinator(self, controller: controller)
     }
 
     func makeUIView(context: Context) -> BackspaceAwareImeTextField {
@@ -1213,11 +1250,14 @@ private struct RemoteImeTextField: UIViewRepresentable {
             for: .editingChanged
         )
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        controller.textField = field
         return field
     }
 
     func updateUIView(_ uiView: BackspaceAwareImeTextField, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.controller = controller
+        controller.textField = uiView
         if uiView.markedTextRange == nil && uiView.text != text {
             uiView.text = text
         }
@@ -1242,19 +1282,37 @@ private struct RemoteImeTextField: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: RemoteImeTextField
+        var controller: RemoteImeFieldController
 
-        init(_ parent: RemoteImeTextField) {
+        init(_ parent: RemoteImeTextField, controller: RemoteImeFieldController) {
             self.parent = parent
+            self.controller = controller
+        }
+
+        private func syncMarkedTextState(for textField: UITextField) {
+            let isMarked = (textField.markedTextRange != nil)
+            if controller.hasMarkedText != isMarked {
+                Task { @MainActor [weak controller] in
+                    controller?.hasMarkedText = isMarked
+                }
+            }
         }
 
         @objc func editingChanged(_ sender: UITextField) {
+            syncMarkedTextState(for: sender)
+            guard sender.markedTextRange == nil else { return }
             let latest = sender.text ?? ""
             if parent.text != latest {
                 parent.text = latest
             }
         }
 
+        func textFieldDidChangeSelection(_ textField: UITextField) {
+            syncMarkedTextState(for: textField)
+        }
+
         func textFieldDidBeginEditing(_ textField: UITextField) {
+            syncMarkedTextState(for: textField)
             if !parent.isFocused {
                 DispatchQueue.main.async {
                     self.parent.isFocused = true
@@ -1263,6 +1321,7 @@ private struct RemoteImeTextField: UIViewRepresentable {
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
+            syncMarkedTextState(for: textField)
             if parent.isFocused {
                 DispatchQueue.main.async {
                     self.parent.isFocused = false
@@ -1271,6 +1330,7 @@ private struct RemoteImeTextField: UIViewRepresentable {
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            syncMarkedTextState(for: textField)
             if textField.markedTextRange != nil {
                 return true
             }
@@ -1335,13 +1395,12 @@ private struct VirtualPcKeySpec: Identifiable {
 private struct SimulatedPcKeyboardView: View {
     let stickyModsMask: UInt8
     let isMacPeer: Bool
+    @Binding var capsOn: Bool
     let onToggleModifier: (RemoteKeyModifier) -> Void
     let onTapKey: (UInt16, UInt8) -> Void
     let onSendMacro: ([UInt16]) -> Void
     let onSwitchToIme: () -> Void
     let onClose: () -> Void
-
-    @State private var capsOn = false
 
     private var shiftOn: Bool {
         (stickyModsMask & RemoteKeyboardMapper.modShift) != 0
@@ -1589,9 +1648,7 @@ private struct HardwareKeyboardCaptureView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: HardwareKeyboardCaptureController, context: Context) {
         uiViewController.getStickyModsMask = getStickyModsMask
         uiViewController.onConsumeStickyModifiers = onConsumeStickyModifiers
-        if uiViewController.view.window != nil && !uiViewController.isFirstResponder {
-            uiViewController.becomeFirstResponder()
-        }
+        uiViewController.claimFirstResponderAsync()
     }
 }
 
@@ -1603,6 +1660,7 @@ private final class HardwareKeyboardCaptureController: UIViewController {
         private let lock = NSLock()
         private var heldVKs = Set<UInt16>()
         private var resignObserver: NSObjectProtocol?
+        private var activeObserver: NSObjectProtocol?
 
         func recordKeyDown(_ vk: UInt16) {
             lock.lock()
@@ -1618,55 +1676,85 @@ private final class HardwareKeyboardCaptureController: UIViewController {
 
         func releaseAllHeldKeys() {
             lock.lock()
-            let pending = Array(heldVKs)
+            let pending = heldVKs
             heldVKs.removeAll()
             lock.unlock()
-            for vk in pending {
-                TetherlyBridge.sendKey(vkCode: vk, down: false, mods: 0)
+            guard !pending.isEmpty else { return }
+            let steps = RemoteKeyboardMapper.releaseHeldKeysSequence(heldVKs: pending)
+            for step in steps {
+                TetherlyBridge.sendKey(vkCode: step.vk, down: step.down, mods: step.mods)
             }
         }
 
-        func installObserverIfNeeded(onResign: @escaping @Sendable () -> Void) {
+        func installObserversIfNeeded(
+            onResign: @escaping @Sendable () -> Void,
+            onBecomeActive: @escaping @Sendable () -> Void
+        ) {
             lock.lock()
-            let alreadyInstalled = (resignObserver != nil)
+            let needResign = (resignObserver == nil)
+            let needActive = (activeObserver == nil)
             lock.unlock()
-            guard !alreadyInstalled else { return }
 
-            let obs = NotificationCenter.default.addObserver(
-                forName: UIApplication.willResignActiveNotification,
-                object: nil,
-                queue: .main
-            ) { _ in
-                onResign()
+            if needResign {
+                let obs = NotificationCenter.default.addObserver(
+                    forName: UIApplication.willResignActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { _ in
+                    onResign()
+                }
+                lock.lock()
+                if resignObserver == nil {
+                    resignObserver = obs
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    NotificationCenter.default.removeObserver(obs)
+                }
             }
 
-            lock.lock()
-            if resignObserver == nil {
-                resignObserver = obs
-                lock.unlock()
-            } else {
-                lock.unlock()
-                NotificationCenter.default.removeObserver(obs)
+            if needActive {
+                let obs = NotificationCenter.default.addObserver(
+                    forName: UIApplication.didBecomeActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { _ in
+                    onBecomeActive()
+                }
+                lock.lock()
+                if activeObserver == nil {
+                    activeObserver = obs
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    NotificationCenter.default.removeObserver(obs)
+                }
             }
         }
 
-        func removeObserver() {
+        func removeObservers() {
             lock.lock()
-            let obs = resignObserver
+            let rObs = resignObserver
+            let aObs = activeObserver
             resignObserver = nil
+            activeObserver = nil
             lock.unlock()
-            if let obs {
-                NotificationCenter.default.removeObserver(obs)
+            if let rObs {
+                NotificationCenter.default.removeObserver(rObs)
+            }
+            if let aObs {
+                NotificationCenter.default.removeObserver(aObs)
             }
         }
     }
 
     private let stateBox = StateBox()
+    private var isViewAppeared = false
 
     override var canBecomeFirstResponder: Bool { true }
 
     deinit {
-        stateBox.removeObserver()
+        stateBox.removeObservers()
         stateBox.releaseAllHeldKeys()
     }
 
@@ -1679,18 +1767,40 @@ private final class HardwareKeyboardCaptureController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isViewAppeared = true
         let box = stateBox
-        box.installObserverIfNeeded {
-            box.releaseAllHeldKeys()
-        }
-        becomeFirstResponder()
+        box.installObserversIfNeeded(
+            onResign: {
+                box.releaseAllHeldKeys()
+            },
+            onBecomeActive: { [weak vc = self] in
+                Task { @MainActor in
+                    vc?.claimFirstResponderIfReady()
+                }
+            }
+        )
+        claimFirstResponderAsync()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stateBox.removeObserver()
+        isViewAppeared = false
+        stateBox.removeObservers()
         stateBox.releaseAllHeldKeys()
-        resignFirstResponder()
+        if isFirstResponder {
+            resignFirstResponder()
+        }
+    }
+
+    func claimFirstResponderAsync() {
+        Task { @MainActor [weak self] in
+            self?.claimFirstResponderIfReady()
+        }
+    }
+
+    private func claimFirstResponderIfReady() {
+        guard isViewAppeared, view.window != nil, !isFirstResponder else { return }
+        becomeFirstResponder()
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

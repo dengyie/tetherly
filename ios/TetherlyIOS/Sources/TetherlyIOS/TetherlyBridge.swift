@@ -299,6 +299,7 @@ public final class TetherlyBridge: ObservableObject {
     private var didAttemptColdStartAutoConnect = false
     private var dataDirectoryURL: URL?
     private var inboxDirectoryURL: URL?
+    private var outboundStagedFiles: [String: URL] = [:]
     private let cleanup = BridgeCleanup()
 
     private final class BridgeCleanup: @unchecked Sendable {
@@ -557,6 +558,7 @@ public final class TetherlyBridge: ObservableObject {
         Self.applyStorageProtection(to: dataDir, isDirectory: true)
         Self.applyStorageProtection(to: inboxDir, isDirectory: true)
         Self.migrateLegacyDataIfNeeded(to: dataDir, inboxDir: inboxDir)
+        Self.purgeAllOutboundTempFiles()
 
         let identityPath = dataDir.appendingPathComponent("identity.bin", isDirectory: false)
         let hadPersistedIdentity = fm.fileExists(atPath: identityPath.path)
@@ -812,6 +814,7 @@ public final class TetherlyBridge: ObservableObject {
             }
         }
         if err.isEmpty {
+            cleanupAllOutboundStagedFiles()
             if rttMs != -1 { rttMs = -1 }
             if !fileTransfers.isEmpty { fileTransfers = [] }
             if let dataDir = dataDirectoryURL {
@@ -831,6 +834,7 @@ public final class TetherlyBridge: ObservableObject {
         let inv = cleanup.updateConnectionSnapshot(isConnected: false, originKey: nil)
         syncPullMirrorPublishedState(presented: inv.presented, acceptedSid: inv.acceptedSid)
         tetherly_detach()
+        cleanupAllOutboundStagedFiles()
         refreshStatus()
     }
 
@@ -893,40 +897,16 @@ public final class TetherlyBridge: ObservableObject {
         }
     }
 
+    private enum OutboundStageResult: Sendable {
+        case staged(URL)
+        case failed(String)
+    }
+
     @discardableResult
-    public func sendFile(url: URL, displayName: String? = nil) -> SendFileResult {
+    public func sendFile(url: URL, displayName: String? = nil) async -> SendFileResult {
         let liveConnState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
         guard liveConnState == .connected else {
             return SendFileResult(ok: false, transferId: "", error: "未连接到桌面主机")
-        }
-
-        let fm = FileManager.default
-        let outboundDir = fm.temporaryDirectory.appendingPathComponent(
-            Self.outboundStagingDirName,
-            isDirectory: true
-        )
-        let dirAttrs: [FileAttributeKey: Any] = [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
-            .posixPermissions: NSNumber(value: Int16(0o700))
-        ]
-        do {
-            try fm.createDirectory(at: outboundDir, withIntermediateDirectories: true, attributes: dirAttrs)
-            Self.applyStorageProtection(to: outboundDir, isDirectory: true)
-        } catch {
-            return SendFileResult(
-                ok: false,
-                transferId: "",
-                error: "创建临时发送目录失败: \(error.localizedDescription)"
-            )
-        }
-
-        Self.pruneStaleOutboundTempFiles(in: outboundDir)
-
-        let didStartAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
         }
 
         let rawName = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
@@ -937,45 +917,28 @@ public final class TetherlyBridge: ObservableObject {
             uuidPrefix: UUID().uuidString,
             displayName: cleanDisplayName
         )
-        let stagingURL = outboundDir.appendingPathComponent(stagingFileName, isDirectory: false)
+        let protectedURLs = Set(outboundStagedFiles.values.map { $0.standardizedFileURL })
 
-        var coordError: NSError?
-        var validationError: String?
-        var copyError: Error?
-        var didCopy = false
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { coordinatedURL in
-            let resourceValues = try? coordinatedURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
-            if resourceValues?.isDirectory == true {
-                validationError = "不支持直接发送文件夹，请选择单个文件"
-                return
-            }
-            do {
-                if fm.fileExists(atPath: stagingURL.path) {
-                    try? fm.removeItem(at: stagingURL)
-                }
-                try fm.copyItem(at: coordinatedURL, to: stagingURL)
-                Self.applyStorageProtection(to: stagingURL, isDirectory: false)
-                didCopy = true
-            } catch {
-                copyError = error
-            }
-        }
-
-        if let validationError {
-            return SendFileResult(ok: false, transferId: "", error: validationError)
-        }
-        if let err = copyError ?? coordError {
-            try? fm.removeItem(at: stagingURL)
-            return SendFileResult(
-                ok: false,
-                transferId: "",
-                error: "读取或复制文件失败: \(err.localizedDescription)"
+        let stageResult = await Task.detached(priority: .userInitiated) {
+            Self.stageOutboundFileOffMainActor(
+                sourceURL: url,
+                stagingFileName: stagingFileName,
+                protectedStagingURLs: protectedURLs
             )
+        }.value
+
+        let stagingURL: URL
+        switch stageResult {
+        case .failed(let message):
+            return SendFileResult(ok: false, transferId: "", error: message)
+        case .staged(let stagedURL):
+            stagingURL = stagedURL
         }
-        guard didCopy, fm.fileExists(atPath: stagingURL.path) else {
-            try? fm.removeItem(at: stagingURL)
-            return SendFileResult(ok: false, transferId: "", error: "无法访问选中的文件")
+
+        let postStageState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
+        guard postStageState == .connected else {
+            try? FileManager.default.removeItem(at: stagingURL)
+            return SendFileResult(ok: false, transferId: "", error: "桌面连接已断开，取消发送")
         }
 
         let json = stagingURL.path.withCString { pathPtr in
@@ -984,16 +947,194 @@ public final class TetherlyBridge: ObservableObject {
             }
         }
         let result = SendFileResultParser.parse(json)
-        if !result.ok {
-            try? fm.removeItem(at: stagingURL)
+        if result.ok && !result.transferId.isEmpty {
+            outboundStagedFiles[result.transferId] = stagingURL
+        } else {
+            try? FileManager.default.removeItem(at: stagingURL)
         }
         let refreshedState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
         refreshFileTransfers(forState: refreshedState)
         return result
     }
 
+    private nonisolated static func outboundStagingDirectoryURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(
+            outboundStagingDirName,
+            isDirectory: true
+        )
+    }
+
+    private nonisolated static func purgeAllOutboundTempFiles() {
+        let fm = FileManager.default
+        let dir = outboundStagingDirectoryURL()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries {
+            try? fm.removeItem(at: entry)
+        }
+    }
+
+    private nonisolated static func stageOutboundFileOffMainActor(
+        sourceURL: URL,
+        stagingFileName: String,
+        protectedStagingURLs: Set<URL>
+    ) -> OutboundStageResult {
+        let fm = FileManager.default
+        let outboundDir = outboundStagingDirectoryURL()
+        let dirAttrs: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .posixPermissions: NSNumber(value: Int16(0o700))
+        ]
+        do {
+            try fm.createDirectory(at: outboundDir, withIntermediateDirectories: true, attributes: dirAttrs)
+            applyStorageProtection(to: outboundDir, isDirectory: true)
+        } catch {
+            return .failed("创建临时发送目录失败: \(error.localizedDescription)")
+        }
+
+        pruneStaleOutboundTempFiles(in: outboundDir, excluding: protectedStagingURLs)
+        let availableCapacity = availableVolumeCapacityBytes(at: outboundDir)
+        let stagingURL = outboundDir.appendingPathComponent(stagingFileName, isDirectory: false)
+
+        let didStartAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        // Reject obviously invalid or oversized local files before NSFileCoordinator triggers reads/downloads.
+        if let earlyValues = try? sourceURL.resourceValues(
+            forKeys: [.isDirectoryKey, .isUbiquitousItemKey, .fileSizeKey]
+        ) {
+            if earlyValues.isDirectory == true {
+                return .failed("不支持直接发送文件夹，请选择单个文件")
+            }
+            let isUbiquitous = earlyValues.isUbiquitousItem == true
+            if let earlySize = earlyValues.fileSize, earlySize >= 0 {
+                let bytes = UInt64(earlySize)
+                if bytes > OutboundFileValidator.maxFileBytes
+                    || (!isUbiquitous && bytes == 0)
+                    || (availableCapacity.map { bytes > $0 } ?? false) {
+                    if let err = OutboundFileValidator.validateFileSize(
+                        fileSizeBytes: bytes,
+                        availableCapacityBytes: availableCapacity
+                    ) {
+                        return .failed(OutboundFileValidator.errorMessage(for: err))
+                    }
+                }
+            }
+        }
+
+        var coordError: NSError?
+        var validationError: String?
+        var copyError: Error?
+        var didCopy = false
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { coordinatedURL in
+            let resourceValues = try? coordinatedURL.resourceValues(
+                forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+            )
+            if resourceValues?.isDirectory == true {
+                validationError = "不支持直接发送文件夹，请选择单个文件"
+                return
+            }
+            if resourceValues?.isRegularFile == false {
+                validationError = "仅支持发送常规文件"
+                return
+            }
+
+            let resolvedSize = resolvedFileSizeBytes(at: coordinatedURL, resourceValues: resourceValues)
+            if let resolvedSize,
+               let sizeErr = OutboundFileValidator.validateFileSize(
+                   fileSizeBytes: resolvedSize,
+                   availableCapacityBytes: availableCapacity
+               ) {
+                validationError = OutboundFileValidator.errorMessage(for: sizeErr)
+                return
+            }
+
+            do {
+                if fm.fileExists(atPath: stagingURL.path) {
+                    try? fm.removeItem(at: stagingURL)
+                }
+                try fm.copyItem(at: coordinatedURL, to: stagingURL)
+                applyStorageProtection(to: stagingURL, isDirectory: false)
+
+                if resolvedSize == nil {
+                    let copiedValues = try? stagingURL.resourceValues(forKeys: [.fileSizeKey])
+                    if let copiedSize = resolvedFileSizeBytes(at: stagingURL, resourceValues: copiedValues),
+                       let sizeErr = OutboundFileValidator.validateFileSize(
+                           fileSizeBytes: copiedSize,
+                           availableCapacityBytes: nil
+                       ) {
+                        try? fm.removeItem(at: stagingURL)
+                        validationError = OutboundFileValidator.errorMessage(for: sizeErr)
+                        return
+                    }
+                }
+                didCopy = true
+            } catch {
+                copyError = error
+            }
+        }
+
+        if let validationError {
+            return .failed(validationError)
+        }
+        if let err = copyError ?? coordError {
+            try? fm.removeItem(at: stagingURL)
+            return .failed("读取或复制文件失败: \(err.localizedDescription)")
+        }
+        guard didCopy, fm.fileExists(atPath: stagingURL.path) else {
+            try? fm.removeItem(at: stagingURL)
+            return .failed("无法访问选中的文件")
+        }
+        return .staged(stagingURL)
+    }
+
+    private nonisolated static func resolvedFileSizeBytes(
+        at url: URL,
+        resourceValues: URLResourceValues?
+    ) -> UInt64? {
+        if let size = resourceValues?.fileSize, size >= 0 {
+            return UInt64(size)
+        }
+        if let fallback = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, fallback >= 0 {
+            return UInt64(fallback)
+        }
+        if let attr = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
+           attr >= 0 {
+            return UInt64(attr)
+        }
+        return nil
+    }
+
+    private nonisolated static func availableVolumeCapacityBytes(at directoryURL: URL) -> UInt64? {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]
+        guard let values = try? directoryURL.resourceValues(forKeys: keys) else {
+            return nil
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return UInt64(max(Int64(0), important))
+        }
+        if let legacy = values.volumeAvailableCapacity {
+            return UInt64(max(0, legacy))
+        }
+        return nil
+    }
+
     private nonisolated static func pruneStaleOutboundTempFiles(
         in dir: URL,
+        excluding protectedURLs: Set<URL> = [],
         now: Date = Date()
     ) {
         let fm = FileManager.default
@@ -1006,6 +1147,9 @@ public final class TetherlyBridge: ObservableObject {
             return
         }
         for entry in entries {
+            if protectedURLs.contains(entry.standardizedFileURL) {
+                continue
+            }
             let values = try? entry.resourceValues(forKeys: Set(keys))
             let timestamp = values?.contentModificationDate ?? values?.creationDate ?? Date.distantPast
             if now.timeIntervalSince(timestamp) > outboundStagingMaxAgeSeconds {
@@ -1043,6 +1187,9 @@ public final class TetherlyBridge: ObservableObject {
         guard !cleanId.isEmpty else { return false }
         let cancelled = cleanId.withCString { ptr in
             tetherly_cancel_file_transfer(ptr)
+        }
+        if cancelled {
+            unlinkOutboundStagedFile(forTransferId: cleanId)
         }
         let refreshedState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
         refreshFileTransfers(forState: refreshedState)
@@ -1526,12 +1673,51 @@ public final class TetherlyBridge: ObservableObject {
             if !fileTransfers.isEmpty {
                 fileTransfers = []
             }
+            cleanupAllOutboundStagedFiles()
             return
         }
         let json = Self.consumeCString(tetherly_file_transfers_json())
         let parsed = FileTransferParser.parse(json)
         if fileTransfers != parsed {
             fileTransfers = parsed
+        }
+        reconcileOutboundStagedFiles(with: parsed)
+    }
+
+    private func reconcileOutboundStagedFiles(with transfers: [FileTransferStatus]) {
+        guard !outboundStagedFiles.isEmpty else { return }
+        var statusById: [String: FileTransferStatus] = [:]
+        statusById.reserveCapacity(transfers.count)
+        for transfer in transfers {
+            statusById[transfer.transferId] = transfer
+        }
+        var idsToUnlink: [String] = []
+        for (transferId, _) in outboundStagedFiles {
+            guard let transfer = statusById[transferId] else {
+                idsToUnlink.append(transferId)
+                continue
+            }
+            if transfer.isCompleted || transfer.isFailed || transfer.isCancelled {
+                idsToUnlink.append(transferId)
+            }
+        }
+        for transferId in idsToUnlink {
+            unlinkOutboundStagedFile(forTransferId: transferId)
+        }
+    }
+
+    private func unlinkOutboundStagedFile(forTransferId transferId: String) {
+        guard let url = outboundStagedFiles.removeValue(forKey: transferId) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func cleanupAllOutboundStagedFiles() {
+        guard !outboundStagedFiles.isEmpty else { return }
+        let urls = Array(outboundStagedFiles.values)
+        outboundStagedFiles.removeAll()
+        let fm = FileManager.default
+        for url in urls {
+            try? fm.removeItem(at: url)
         }
     }
 
