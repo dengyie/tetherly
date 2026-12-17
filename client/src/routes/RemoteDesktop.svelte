@@ -183,6 +183,39 @@
   let suppressEscapeKeyup = false;
   let suppressSpaceKeyup = false;
   let suppressDisplayDigitKeyup: string | null = null;
+  const HOTKEY_MOD_ORDER: Record<string, number> = { ctrl: 0, alt: 1, shift: 2, super: 3 };
+
+  function normalizeHotkeyChord(raw: string): string {
+    const parts = raw
+      .split("+")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length === 0) return "";
+    const mods: string[] = [];
+    const seen = new Set<string>();
+    const keys: string[] = [];
+    for (const part of parts) {
+      const canonicalMod =
+        part === "control"
+          ? "ctrl"
+          : part === "option"
+            ? "alt"
+            : part === "meta" || part === "cmd" || part === "win" || part === "os"
+              ? "super"
+              : part;
+      if (canonicalMod in HOTKEY_MOD_ORDER) {
+        if (!seen.has(canonicalMod)) {
+          seen.add(canonicalMod);
+          mods.push(canonicalMod);
+        }
+      } else {
+        keys.push(part);
+      }
+    }
+    mods.sort((a, b) => HOTKEY_MOD_ORDER[a] - HOTKEY_MOD_ORDER[b]);
+    return [...mods, ...keys].join("+");
+  }
+
   let conflictedHotkeys = new Set<string>();
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
@@ -455,9 +488,16 @@
       .then((hk) => {
         if (!alive || !hk || typeof hk !== "object") return;
         const next = new Set<string>();
-        for (const field of [hk.toggle_lock, hk.emergency_reclaim, hk.switch_next_peer, hk.sync_clipboard]) {
+        for (const field of [
+          hk.toggle_lock,
+          hk.emergency_reclaim,
+          hk.switch_next_peer,
+          hk.sync_clipboard,
+          ...(hk.peer_jumps ?? []).map((b) => b.chord),
+        ]) {
           if (typeof field === "string" && field.trim()) {
-            next.add(field.trim().toLowerCase());
+            const norm = normalizeHotkeyChord(field);
+            if (norm) next.add(norm);
           }
         }
         for (const jump of hk.peer_jumps ?? []) {
@@ -474,7 +514,7 @@
   });
 
   // React to parent-forwarded `displays_updated` ticks without overwriting shared transport subscribers.
-  let prevDisplaysTick = $state(0);
+  let prevDisplaysTick = 0;
   $effect(() => {
     const cur = displaysTick;
     if (cur === undefined || cur === prevDisplaysTick) return;
@@ -845,6 +885,8 @@
       pageHidden = document.hidden;
       if (document.hidden) {
         if (spaceHeld) suppressSpaceKeyup = true;
+        suppressDisplayDigitKeyup = null;
+        suppressEscapeKeyup = false;
         spaceHeld = false;
         panState = null;
         panDidDrag = false;
@@ -859,6 +901,8 @@
     };
     const onWindowBlur = () => {
       if (spaceHeld) suppressSpaceKeyup = true;
+      suppressDisplayDigitKeyup = null;
+      suppressEscapeKeyup = false;
       spaceHeld = false;
       panState = null;
       panDidDrag = false;
@@ -999,6 +1043,8 @@
   function clearInputQueueState() {
     inputQueue.clear();
     wheelAcc.reset();
+    suppressDisplayDigitKeyup = null;
+    suppressEscapeKeyup = false;
     heldMouseButtons = 0;
     heldMousePointerId = null;
     lastMappedPt = null;
@@ -1523,6 +1569,8 @@
     if (toolbarPointerDown || (next && (next === canvasEl || next === imeInputEl))) return;
     isImeComposing = false;
     canvasFocused = false;
+    suppressDisplayDigitKeyup = null;
+    suppressEscapeKeyup = false;
     spaceHeld = false;
     panState = null;
     panDidDrag = false;
@@ -2289,6 +2337,7 @@
     : "flex min-h-0 flex-1 flex-col gap-2.5"}
 >
   {#if !isFullscreen}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <section class="panel flex flex-col gap-2.5" onpointerdown={markToolbarPointerDown}>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
@@ -2547,6 +2596,7 @@
           class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-2)] pt-2"
           role="toolbar"
           aria-label="移动端快捷操作栏"
+          tabindex="-1"
           data-testid="mobile-quick-actions"
           onpointerdown={markToolbarPointerDown}
         >

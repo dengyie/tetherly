@@ -370,6 +370,7 @@ pub async fn input(node: &Node) -> Input {
         lock_mode: Some(lock.lock_mode.as_str().to_string()),
         lock_reason: lock.lock_reason.map(str::to_string),
         lock_expires_at_ms: lock.expires_at_ms,
+        inject_degraded: r.inject_degraded,
     }
 }
 
@@ -2507,6 +2508,10 @@ pub async fn input_status(node: &Node) -> InputStatus {
         rx_apply_max_us: rep.rx_apply_max_us,
         tx_moves_coalesced: rep.tx_moves_coalesced,
         capture_coalesced: rep.capture_coalesced,
+        inject_degraded: rep.inject_degraded,
+        inject_last_us: rep.inject_last_us,
+        inject_max_us: rep.inject_max_us,
+        inject_coalesced: rep.inject_coalesced,
     }
 }
 

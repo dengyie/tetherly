@@ -150,6 +150,10 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         peer: Option<String>,
     },
+    InputInjectHealthChanged {
+        degraded: bool,
+        timestamp_ms: u64,
+    },
     NetworkRefreshed {
         iface_count: usize,
         listen_count: usize,
@@ -2186,6 +2190,13 @@ pub fn input_seat_changed(
         seat: seat.into(),
         channel_open,
         peer,
+    }
+}
+
+pub fn input_inject_health_changed(degraded: bool, timestamp_ms: u64) -> UiEvent {
+    UiEvent::InputInjectHealthChanged {
+        degraded,
+        timestamp_ms,
     }
 }
 

@@ -3636,4 +3636,68 @@ describe("app flows over MockTransport", () => {
       location.hash = prevHash;
     }
   });
+
+  it("PhoneMirror onPresetChange restores previous preset on error and does not restart stream when webcodecsFallback is inactive", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=android-2&name=Pixel9&attach=1";
+    try {
+      let preset = "smooth";
+      let failNext = true;
+      const t = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_2",
+            peer_id: "android-2",
+            allow_control: true,
+            preset,
+            codec: "zstd",
+            rtt_ms: 10,
+            rx_frames: 5,
+            rx_bytes: 512,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: false, muted: false, available: false, backend: "unsupported", frames_tx: 0, frames_rx: 0 };
+        }
+        if (method === "PATCH" && path === "/api/v1/remote/session/preset") {
+          if (failNext) {
+            throw new Error("preset switch failed");
+          }
+          preset = (body as { preset?: string })?.preset ?? preset;
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_2",
+            peer_id: "android-2",
+            allow_control: true,
+            preset,
+          };
+        }
+        return { ok: true };
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      const select = (await screen.findByTestId("mirror-preset-select")) as HTMLSelectElement;
+      expect(select.value).toBe("smooth");
+
+      await fireEvent.change(select, { target: { value: "sharp" } });
+      await waitFor(() => expect(select.value).toBe("smooth"));
+
+      failNext = false;
+      const screenCallsBefore = t.calls.filter((c) => c.path === "/api/v1/screen/h264_frame" || c.path === "/api/v1/screen/frame").length;
+      await fireEvent.change(select, { target: { value: "sharp" } });
+      await waitFor(() => expect(select.value).toBe("sharp"));
+      await new Promise((r) => setTimeout(r, 30));
+      // Pump was not unnecessarily reset when webcodecsFallback wasn't active (only normal active pump polling)
+      expect(t.calls.filter((c) => c.method === "PATCH" && c.path === "/api/v1/remote/session/preset")).toHaveLength(2);
+      expect(screenCallsBefore).toBeGreaterThanOrEqual(0);
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
 });

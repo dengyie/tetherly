@@ -160,9 +160,11 @@
   let updateEventSeq = 0;
   let updateEvent = $state<{ seq: number; payload: unknown } | null>(null);
   let updateFetchInFlight = false;
+  let pendingUpdateRefresh = false;
   let updateInfo = $state<UpdateStatus | null>(null);
   let updateBannerDismissed = $state(false);
   let settingsInitialTab = $state<string | undefined>(undefined);
+  let diagnosticsInitialTab = $state<string | undefined>(undefined);
   let inbox: InboxState = $state.raw(initialInbox());
   let layout: LayoutState = $state.raw(initialLayout());
   let settings: SettingsState = $state.raw(initialSettings());
@@ -380,6 +382,7 @@
       | {
           route?: unknown;
           peer?: unknown;
+          tab?: unknown;
           addrs?: unknown;
           port?: unknown;
           pin?: unknown;
@@ -410,6 +413,9 @@
         : null;
       openPairing(target.route === "pair-dial" || hasPrefill ? "dial" : "scan", prefill);
     } else if (nav.some((n) => n.id === target.route)) {
+      if (target.route === "diagnostics" && target.tab) {
+        diagnosticsInitialTab = target.tab;
+      }
       page = target.route as Page;
       mobileNavOpen = false;
     }
@@ -792,21 +798,9 @@
               !isTrayPanel &&
               !isPhoneMirror &&
               api &&
-              !updateFetchInFlight &&
               (updateInfo === null || isUpdateTerminalTransition(prevPhase, patched?.phase))
             ) {
-              updateFetchInFlight = true;
-              void api
-                .updateStatus()
-                .then((st) => {
-                  if (st && typeof st.update_available === "boolean") {
-                    updateInfo = st;
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  updateFetchInFlight = false;
-                });
+              fetchAppUpdateStatus();
             }
           } else if (diag.kind === "remote_session" && payload) {
             if (payload.active === true) {
@@ -885,7 +879,16 @@
             }
           }
         }
-        if (ev.type === "snapshot" || sec === "activity" || ev.type === "activity.changed") {
+        const invalidTopic =
+          ev.type === "invalidated" && ev.data && typeof ev.data === "object"
+            ? (ev.data as { topic?: unknown }).topic
+            : undefined;
+        if (
+          ev.type === "snapshot" ||
+          sec === "activity" ||
+          ev.type === "activity.changed" ||
+          invalidTopic === "clipboard"
+        ) {
           activityTick += 1;
         }
         if (
@@ -916,14 +919,7 @@
             updateProbeTimer = setTimeout(() => {
               updateProbeTimer = null;
               if (stopped || !api) return;
-              void api
-                .updateStatus()
-                .then((st) => {
-                  if (!stopped && st && typeof st.update_available === "boolean") {
-                    updateInfo = st;
-                  }
-                })
-                .catch(() => {});
+              fetchAppUpdateStatus();
             }, 1500);
           }
         }
@@ -990,6 +986,31 @@
         .catch(() => {});
     }
 
+    const fetchAppUpdateStatus = () => {
+      if (stopped || !api || isTrayPanel || isPhoneMirror) return;
+      if (updateFetchInFlight) {
+        pendingUpdateRefresh = true;
+        return;
+      }
+      updateFetchInFlight = true;
+      pendingUpdateRefresh = false;
+      void api
+        .updateStatus()
+        .then((st) => {
+          if (!stopped && st && typeof st.update_available === "boolean") {
+            updateInfo = st;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          updateFetchInFlight = false;
+          if (!stopped && pendingUpdateRefresh) {
+            pendingUpdateRefresh = false;
+            fetchAppUpdateStatus();
+          }
+        });
+    };
+
     const unsubVis = isTauri()
       ? listenWindowVisibility((visible) => {
           if (!visible) {
@@ -1002,6 +1023,36 @@
         })
       : null;
     const unsubTrayShown = isTauri() && isTrayPanel ? listenTrayShown(() => wakeHydrate()) : null;
+    const trayVisibilityUnsubs: Array<() => void> = [];
+    if (isTauri() && isTrayPanel) {
+      const tauriEvt = (
+        globalThis as {
+          __TAURI__?: {
+            event?: { listen?: (ev: string, h: (e: { payload: unknown }) => void) => Promise<() => void> };
+          };
+        }
+      ).__TAURI__?.event;
+      if (tauriEvt?.listen) {
+        for (const ch of ["tray-visibility", "tetherly://tray-visibility"]) {
+          void tauriEvt
+            .listen(ch, (e) => {
+              if (stopped) return;
+              const p = e?.payload as { visible?: unknown } | null;
+              if (p && typeof p === "object" && p.visible === true) {
+                wakeHydrate();
+              }
+            })
+            .then((u) => {
+              if (stopped) {
+                u();
+              } else {
+                trayVisibilityUnsubs.push(u);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    }
     const unsubSyncClip =
       isTauri() && !isTrayPanel
         ? listenSyncClip(() => {
@@ -1038,6 +1089,7 @@
 
     return () => {
       stopped = true;
+      pendingUpdateRefresh = false;
       refreshImpl = null;
       refreshOffersImpl = null;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
@@ -1047,6 +1099,13 @@
       }
       unsubVis?.();
       unsubTrayShown?.();
+      for (const u of trayVisibilityUnsubs.splice(0)) {
+        try {
+          u();
+        } catch {
+          // ignore unlisten error
+        }
+      }
       unsubSyncClip?.();
       unsubTrayError?.();
       unsubLinkDetail?.();
@@ -1372,7 +1431,16 @@
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}
-            <Diagnostics {api} {sseEvents} {devices} {input} linkState={$linkState} linkDetail={$linkDetail} />
+            <Diagnostics
+              {api}
+              {sseEvents}
+              {devices}
+              {input}
+              linkState={$linkState}
+              linkDetail={$linkDetail}
+              initialTab={diagnosticsInitialTab}
+              onInitialTabConsumed={() => (diagnosticsInitialTab = undefined)}
+            />
           {/if}
         </div>
       </div>

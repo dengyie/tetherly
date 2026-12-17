@@ -56,6 +56,14 @@ static INPUT_INJECT_LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 static INPUT_INJECT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static INPUT_INJECT_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub static INPUT_INJECT_DEGRADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+type InputDegradedCallback = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
+static INPUT_DEGRADED_CB: std::sync::Mutex<Option<InputDegradedCallback>> =
+    std::sync::Mutex::new(None);
+
 /// Latest and peak OS input-injection latencies (`SendInput` on Windows) in microseconds.
 pub fn input_inject_latency_us() -> (u64, u64) {
     use std::sync::atomic::Ordering;
@@ -68,6 +76,32 @@ pub fn input_inject_latency_us() -> (u64, u64) {
 /// Number of `Move` operations coalesced inside the OS input-injection queue.
 pub fn input_inject_coalesced() -> u64 {
     INPUT_INJECT_COALESCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether Windows `SendInput` move injection is currently in degraded fallback mode.
+pub fn input_inject_degraded() -> bool {
+    INPUT_INJECT_DEGRADED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Register or replace a callback notified when Windows input-injection degraded state flips.
+/// Callable on all OSes (no-op trigger on non-Windows).
+pub fn set_input_degraded_callback(cb: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {
+    let mut guard = INPUT_DEGRADED_CB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(cb);
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn notify_input_degraded_changed(degraded: bool) {
+    INPUT_INJECT_DEGRADED.store(degraded, std::sync::atomic::Ordering::Release);
+    let cb = INPUT_DEGRADED_CB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(cb) = cb {
+        cb(degraded);
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -88,7 +122,14 @@ pub(super) const WIN_SENDINPUT_DEGRADED_STREAK_COUNT: u8 = 2;
 pub(super) const WIN_SENDINPUT_RECOVER_US: u64 = 15_000;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) const WIN_SENDINPUT_PROBE_INTERVAL_MS: u64 = 3_000;
+pub(super) const WIN_SENDINPUT_RECOVER_STREAK: u8 = 3;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_PROBE_BACKOFF_MS: [u64; 5] =
+    [15_000, 30_000, 60_000, 120_000, 300_000];
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_HEALTHY_RESET_MS: u64 = 60_000;
 
 /// Method chosen for a Windows absolute pointer move.
 #[cfg(any(windows, test))]
@@ -99,37 +140,98 @@ pub(super) enum WinMoveMethod {
     SetCursorPos,
 }
 
-/// Adaptive move-injection policy for Windows `WinInjectDispatcher`.
-///
-/// While any mouse button is held (`buttons_down != 0`, e.g. drag-selecting text
-/// or dragging windows), `SendInput` is ALWAYS used so applications and Chromium/
-/// Electron renderers receive hardware-path drag motion. When free-cursor hover
-/// `SendInput` stalls due to slow third-party `WH_MOUSE_LL` hooks, it switches
-/// free hover (`buttons_down == 0`) to `SetCursorPos` while probing `SendInput`
-/// periodically to auto-recover and keep `GetLastInputInfo` alive.
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Debug, Clone, Copy, Default)]
+pub(super) fn drag_uses_set_cursor_pos_from_val(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    )
+}
+
+/// Adaptive move-injection policy for Windows `WinInjectDispatcher`.
+///
+/// While healthy, `SendInput` handles all moves. When slow third-party
+/// `WH_MOUSE_LL` hooks stall `SendInput`, it switches moves (including drags
+/// unless `TETHERLY_WIN_DRAG_SENDINPUT=1|true`, and always when paired with a
+/// button) to `SetCursorPos` while probing free hover moves with exponential
+/// backoff and a 3-move recovery hysteresis.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct WinMoveInjectionPolicy {
     degraded: bool,
     slow_streak: u8,
+    recover_streak: u8,
+    probe_stage: u8,
     last_sendinput_ms: u64,
+    healthy_since_ms: u64,
+    drag_uses_set_cursor_pos: bool,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Default for WinMoveInjectionPolicy {
+    fn default() -> Self {
+        Self::with_drag_uses_set_cursor_pos(true)
+    }
 }
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 impl WinMoveInjectionPolicy {
+    pub(super) fn from_env() -> Self {
+        let val = std::env::var("TETHERLY_WIN_DRAG_SENDINPUT").ok();
+        Self::with_drag_uses_set_cursor_pos(drag_uses_set_cursor_pos_from_val(val.as_deref()))
+    }
+
+    pub(super) fn with_drag_uses_set_cursor_pos(drag_uses_set_cursor_pos: bool) -> Self {
+        Self {
+            degraded: false,
+            slow_streak: 0,
+            recover_streak: 0,
+            probe_stage: 0,
+            last_sendinput_ms: 0,
+            healthy_since_ms: 0,
+            drag_uses_set_cursor_pos,
+        }
+    }
+
     pub(super) fn is_degraded(&self) -> bool {
         self.degraded
     }
 
-    pub(super) fn choose(&self, buttons_down: u8, now_ms: u64) -> WinMoveMethod {
-        if buttons_down != 0 || !self.degraded {
+    pub(super) fn probe_interval_ms(&self) -> u64 {
+        let idx = (self.probe_stage as usize).min(WIN_SENDINPUT_PROBE_BACKOFF_MS.len() - 1);
+        WIN_SENDINPUT_PROBE_BACKOFF_MS[idx]
+    }
+
+    pub(super) fn choose(
+        &self,
+        buttons_down: u8,
+        paired_with_button: bool,
+        now_ms: u64,
+    ) -> WinMoveMethod {
+        if !self.degraded {
             return WinMoveMethod::SendInput;
         }
+        if paired_with_button {
+            return WinMoveMethod::SetCursorPos;
+        }
+        if buttons_down != 0 {
+            return if self.drag_uses_set_cursor_pos {
+                WinMoveMethod::SetCursorPos
+            } else {
+                WinMoveMethod::SendInput
+            };
+        }
+        if self.recover_streak > 0 {
+            return WinMoveMethod::SendInput;
+        }
+        let interval_ms = self.probe_interval_ms();
         if self.last_sendinput_ms == 0
             || now_ms < self.last_sendinput_ms
-            || now_ms.saturating_sub(self.last_sendinput_ms) >= WIN_SENDINPUT_PROBE_INTERVAL_MS
+            || now_ms.saturating_sub(self.last_sendinput_ms) >= interval_ms
         {
             WinMoveMethod::SendInput
         } else {
@@ -137,34 +239,86 @@ impl WinMoveInjectionPolicy {
         }
     }
 
-    /// Record completion of a `SendInput` move injection and return `Some(true)` on
+    fn maybe_reset_probe_stage(&mut self, now_ms: u64) {
+        if self.healthy_since_ms != 0
+            && now_ms >= self.healthy_since_ms
+            && now_ms.saturating_sub(self.healthy_since_ms) >= WIN_SENDINPUT_HEALTHY_RESET_MS
+        {
+            self.probe_stage = 0;
+            self.healthy_since_ms = 0;
+        }
+    }
+
+    fn advance_probe_stage(&mut self) {
+        let max_stage = (WIN_SENDINPUT_PROBE_BACKOFF_MS.len() - 1) as u8;
+        self.probe_stage = self.probe_stage.saturating_add(1).min(max_stage);
+    }
+
+    fn enter_degraded(&mut self, now_ms: u64) -> Option<bool> {
+        if self.healthy_since_ms != 0
+            && now_ms >= self.healthy_since_ms
+            && now_ms.saturating_sub(self.healthy_since_ms) < WIN_SENDINPUT_HEALTHY_RESET_MS
+        {
+            self.advance_probe_stage();
+        }
+        self.degraded = true;
+        self.slow_streak = 0;
+        self.recover_streak = 0;
+        Some(true)
+    }
+
+    fn record_healthy_sendinput(&mut self, elapsed_us: u64, now_ms: u64) -> Option<bool> {
+        self.maybe_reset_probe_stage(now_ms);
+        if elapsed_us >= WIN_SENDINPUT_DEGRADED_SINGLE_US {
+            return self.enter_degraded(now_ms);
+        }
+        if elapsed_us >= WIN_SENDINPUT_DEGRADED_STREAK_US {
+            self.slow_streak = self.slow_streak.saturating_add(1);
+            if self.slow_streak >= WIN_SENDINPUT_DEGRADED_STREAK_COUNT {
+                return self.enter_degraded(now_ms);
+            }
+        } else {
+            self.slow_streak = 0;
+        }
+        None
+    }
+
+    /// Record completion of a standalone `SendInput` move injection and return `Some(true)` on
     /// healthy -> degraded transition or `Some(false)` on degraded -> healthy recovery.
     pub(super) fn record_sendinput_move(&mut self, elapsed_us: u64, now_ms: u64) -> Option<bool> {
         self.last_sendinput_ms = now_ms;
         if !self.degraded {
-            if elapsed_us >= WIN_SENDINPUT_DEGRADED_SINGLE_US {
-                self.degraded = true;
-                self.slow_streak = 0;
-                return Some(true);
-            }
-            if elapsed_us >= WIN_SENDINPUT_DEGRADED_STREAK_US {
-                self.slow_streak = self.slow_streak.saturating_add(1);
-                if self.slow_streak >= WIN_SENDINPUT_DEGRADED_STREAK_COUNT {
-                    self.degraded = true;
-                    self.slow_streak = 0;
-                    return Some(true);
-                }
-            } else {
-                self.slow_streak = 0;
-            }
-            None
-        } else if elapsed_us <= WIN_SENDINPUT_RECOVER_US {
-            self.degraded = false;
-            self.slow_streak = 0;
-            Some(false)
-        } else {
-            None
+            return self.record_healthy_sendinput(elapsed_us, now_ms);
         }
+        if elapsed_us <= WIN_SENDINPUT_RECOVER_US {
+            self.recover_streak = self.recover_streak.saturating_add(1);
+            if self.recover_streak >= WIN_SENDINPUT_RECOVER_STREAK {
+                self.degraded = false;
+                self.slow_streak = 0;
+                self.recover_streak = 0;
+                self.healthy_since_ms = now_ms;
+                return Some(false);
+            }
+        } else {
+            self.recover_streak = 0;
+            self.advance_probe_stage();
+        }
+        None
+    }
+
+    /// Record completion of non-move mouse `SendInput` (`button_down`, `button_up`,
+    /// `move_button_*`, `wheel`) so stalls immediately enter `degraded` and reset recovery.
+    pub(super) fn record_sendinput_other(&mut self, elapsed_us: u64, now_ms: u64) -> Option<bool> {
+        if !self.degraded {
+            self.last_sendinput_ms = now_ms;
+            return self.record_healthy_sendinput(elapsed_us, now_ms);
+        }
+        if elapsed_us > WIN_SENDINPUT_RECOVER_US {
+            self.last_sendinput_ms = now_ms;
+            self.recover_streak = 0;
+            self.advance_probe_stage();
+        }
+        None
     }
 }
 
@@ -503,7 +657,7 @@ fn win_button_input(
 }
 
 #[cfg(windows)]
-fn win_inject_wheel(dx: i16, dy: i16) {
+fn win_inject_wheel(dx: i16, dy: i16) -> usize {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
     let mut inputs = Vec::with_capacity(2);
     if dy != 0 {
@@ -514,7 +668,9 @@ fn win_inject_wheel(dx: i16, dy: i16) {
         let delta = i32::from(dx).saturating_mul(120);
         inputs.push(make_mouse_input(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32));
     }
+    let count = inputs.len();
     send_win_inputs(&mut inputs);
+    count
 }
 
 #[cfg(windows)]
@@ -564,6 +720,13 @@ fn win_inject_key(code: u16, down: bool, mods: u8) {
     send_win_inputs(&mut inputs);
 }
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn key_batch_has_modifier(keys: &[(u16, bool, u8)]) -> bool {
+    keys.iter()
+        .any(|&(code, _, _)| tetherly_core::modifier_for_vk(code).is_some())
+}
+
 #[cfg(windows)]
 fn win_inject_keys(keys: &[(u16, bool, u8)]) {
     let mut inputs: Vec<_> = keys
@@ -574,17 +737,18 @@ fn win_inject_keys(keys: &[(u16, bool, u8)]) {
 }
 
 #[cfg(windows)]
-fn win_inject_unicode(codepoint: u32) {
+fn win_inject_unicode(codepoint: u32) -> usize {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     };
     let Some(plan) = windows_unicode_plan(codepoint) else {
-        return;
+        return 0;
     };
     match plan {
         WindowsUnicodePlan::VirtualKey(vk) => {
             win_inject_key(vk, true, 0);
             win_inject_key(vk, false, 0);
+            2
         }
         WindowsUnicodePlan::Utf16Sequence(steps) => {
             let mut inputs: Vec<INPUT> = steps
@@ -606,6 +770,7 @@ fn win_inject_unicode(codepoint: u32) {
                     },
                 })
                 .collect();
+            let count = inputs.len();
             if !inputs.is_empty() {
                 unsafe {
                     SendInput(
@@ -615,6 +780,7 @@ fn win_inject_unicode(codepoint: u32) {
                     );
                 }
             }
+            count
         }
     }
 }
@@ -671,7 +837,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                 let mut last_move: Option<(bool, i32, i32, std::time::Instant)> = None;
                 let mut last_slow_warn_ms: u64 = 0;
                 let mut buttons_down: u8 = 0;
-                let mut move_policy = WinMoveInjectionPolicy::default();
+                let mut move_policy = WinMoveInjectionPolicy::from_env();
                 loop {
                     let (op, paired_btn, key_batch, pending_before, move_reset) = {
                         let mut q = worker_shared
@@ -692,7 +858,12 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                             None
                         };
                         let key_batch = if let InjectOp::Key { code, down, mods } = op {
-                            Some(q.pop_key_batch((code, down, mods), 8))
+                            let max_batch = if !down && move_policy.is_degraded() {
+                                1
+                            } else {
+                                8
+                            };
+                            Some(q.pop_key_batch((code, down, mods), max_batch))
                         } else {
                             None
                         };
@@ -705,6 +876,9 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                     let mut op_name = op.kind_name();
                     let mut ran_sendinput = true;
                     let mut standalone_sendinput_move = false;
+                    let mut is_mouse_sendinput_other = false;
+                    let mut batch_len: usize = 0;
+                    let mut key_is_modifier = false;
                     match op {
                         InjectOp::Move { x, y } => {
                             let (is_virt, px, py, abs_x, abs_y, flags) =
@@ -717,7 +891,6 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                         && ly == abs_y
                                         && at.elapsed() < MOVE_DEDUP_WINDOW
                             );
-                            let method = move_policy.choose(buttons_down, super::now_mono_ms());
                             let btn_opt = if let Some((mask, down)) = paired_btn {
                                 if down {
                                     buttons_down |= mask;
@@ -733,6 +906,11 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                             } else {
                                 None
                             };
+                            let method = move_policy.choose(
+                                buttons_down,
+                                paired_btn.is_some(),
+                                super::now_mono_ms(),
+                            );
                             let mut inputs = Vec::with_capacity(2);
                             if !is_dup {
                                 match method {
@@ -763,9 +941,12 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                             if inputs.is_empty() {
                                 ran_sendinput = false;
                             } else {
+                                batch_len = inputs.len();
                                 standalone_sendinput_move = !is_dup
                                     && method == WinMoveMethod::SendInput
-                                    && btn_opt.is_none();
+                                    && btn_opt.is_none()
+                                    && (buttons_down == 0 || !move_policy.is_degraded());
+                                is_mouse_sendinput_other = !standalone_sendinput_move;
                                 send_win_inputs(&mut inputs);
                                 if !is_dup && method == WinMoveMethod::SendInput {
                                     last_move = Some((
@@ -784,20 +965,36 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                 } else {
                                     buttons_down &= !mask;
                                 }
+                                batch_len = 1;
+                                is_mouse_sendinput_other = true;
                                 send_win_inputs(&mut [btn_input]);
                             } else {
                                 ran_sendinput = false;
                             }
                         }
-                        InjectOp::Wheel { dx, dy } => win_inject_wheel(dx, dy),
+                        InjectOp::Wheel { dx, dy } => {
+                            batch_len = win_inject_wheel(dx, dy);
+                            if batch_len == 0 {
+                                ran_sendinput = false;
+                            } else {
+                                is_mouse_sendinput_other = true;
+                            }
+                        }
                         InjectOp::Key { .. } => {
                             if let Some(ref keys) = key_batch {
+                                batch_len = keys.len();
+                                key_is_modifier = key_batch_has_modifier(keys);
                                 win_inject_keys(keys);
                             } else {
                                 ran_sendinput = false;
                             }
                         }
-                        InjectOp::Unicode { codepoint } => win_inject_unicode(codepoint),
+                        InjectOp::Unicode { codepoint } => {
+                            batch_len = win_inject_unicode(codepoint);
+                            if batch_len == 0 {
+                                ran_sendinput = false;
+                            }
+                        }
                         InjectOp::SetTargetMonitorRect(rect) => {
                             active_rect = rect;
                             last_move = None;
@@ -809,42 +1006,47 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                         INPUT_INJECT_LAST_US.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
                         INPUT_INJECT_MAX_US
                             .fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
-                        if standalone_sendinput_move {
-                            let now = super::now_mono_ms();
-                            if let Some(entered_degraded) =
-                                move_policy.record_sendinput_move(elapsed_us, now)
-                            {
-                                if entered_degraded {
-                                    tracing::warn!(
-                                        elapsed_ms = elapsed_us / 1000,
-                                        "Windows SendInput degraded; enabling SetCursorPos fast path for free-cursor moves"
-                                    );
-                                } else {
-                                    tracing::info!(
-                                        elapsed_ms = elapsed_us / 1000,
-                                        "Windows SendInput recovered; returning to SendInput for all moves"
-                                    );
-                                }
-                            }
-                        }
-                        if elapsed_us >= 100_000 {
-                            let now = super::now_mono_ms();
-                            if super::due_after(now, last_slow_warn_ms, 2_000) {
-                                last_slow_warn_ms = now;
-                                let pending_after = worker_shared
-                                    .0
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .len();
+                        let now = super::now_mono_ms();
+                        let transition = if standalone_sendinput_move {
+                            move_policy.record_sendinput_move(elapsed_us, now)
+                        } else if is_mouse_sendinput_other {
+                            move_policy.record_sendinput_other(elapsed_us, now)
+                        } else {
+                            None
+                        };
+                        if let Some(entered_degraded) = transition {
+                            notify_input_degraded_changed(entered_degraded);
+                            if entered_degraded {
                                 tracing::warn!(
                                     elapsed_ms = elapsed_us / 1000,
                                     op = op_name,
-                                    pending = pending_after,
-                                    pending_before,
-                                    degraded = move_policy.is_degraded(),
-                                    "slow Windows input injection (SendInput)"
+                                    "Windows SendInput degraded; enabling SetCursorPos fast path"
+                                );
+                            } else {
+                                tracing::info!(
+                                    elapsed_ms = elapsed_us / 1000,
+                                    "Windows SendInput recovered; returning to SendInput for all moves"
                                 );
                             }
+                        }
+                        if elapsed_us >= 100_000 && super::due_after(now, last_slow_warn_ms, 2_000) {
+                            last_slow_warn_ms = now;
+                            let pending_after = worker_shared
+                                .0
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .len();
+                            tracing::warn!(
+                                elapsed_ms = elapsed_us / 1000,
+                                op = op_name,
+                                batch_len,
+                                buttons_down,
+                                key_is_modifier,
+                                pending = pending_after,
+                                pending_before,
+                                degraded = move_policy.is_degraded(),
+                                "slow Windows input injection (SendInput)"
+                            );
                         }
                     }
                 }
@@ -1591,10 +1793,10 @@ mod tests {
     }
 
     #[test]
-    fn win_move_policy_enters_degraded_and_recovers_while_preserving_drag_sendinput() {
+    fn win_move_policy_enters_degraded_hysteresis_backoff_and_drag_fallback() {
         let mut p = WinMoveInjectionPolicy::default();
         assert!(!p.is_degraded());
-        assert_eq!(p.choose(0, 1_000), WinMoveMethod::SendInput);
+        assert_eq!(p.choose(0, false, 1_000), WinMoveMethod::SendInput);
 
         // Single moderate stall (<80ms) does not degrade until 2 consecutive >=40ms stalls.
         assert_eq!(p.record_sendinput_move(45_000, 1_050), None);
@@ -1603,44 +1805,215 @@ mod tests {
         assert_eq!(p.record_sendinput_move(5_000, 1_070), None);
         assert_eq!(p.record_sendinput_move(45_000, 1_120), None);
         assert!(!p.is_degraded());
-        // Two consecutive >=40ms stalls enter degraded mode.
+        // Two consecutive >=40ms stalls enter degraded mode at stage 0 (15s probe interval).
         assert_eq!(p.record_sendinput_move(42_000, 1_170), Some(true));
         assert!(p.is_degraded());
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[0]);
 
         // Free hover uses SetCursorPos inside the probe window, then probes via SendInput.
-        assert_eq!(p.choose(0, 1_200), WinMoveMethod::SetCursorPos);
+        assert_eq!(p.choose(0, false, 1_200), WinMoveMethod::SetCursorPos);
         assert_eq!(
-            p.choose(0, 1_170 + WIN_SENDINPUT_PROBE_INTERVAL_MS - 1),
+            p.choose(0, false, 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0] - 1),
             WinMoveMethod::SetCursorPos
         );
         assert_eq!(
-            p.choose(0, 1_170 + WIN_SENDINPUT_PROBE_INTERVAL_MS),
+            p.choose(0, false, 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]),
             WinMoveMethod::SendInput
         );
 
-        // Critical invariant: active drag/selection (any button held) ALWAYS uses SendInput.
+        // Default drag_uses_set_cursor_pos=true: drag moves also bypass SendInput while degraded,
+        // and never trigger a probe even past the probe interval.
         assert_eq!(
-            p.choose(tetherly_core::BTN_LEFT, 1_200),
-            WinMoveMethod::SendInput
+            p.choose(
+                tetherly_core::BTN_LEFT,
+                false,
+                1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
+            ),
+            WinMoveMethod::SetCursorPos
         );
         assert_eq!(
-            p.choose(tetherly_core::BTN_RIGHT, 1_200),
-            WinMoveMethod::SendInput
+            p.choose(
+                tetherly_core::BTN_RIGHT,
+                false,
+                1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
+            ),
+            WinMoveMethod::SetCursorPos
         );
 
-        // Probe > RECOVER_US stays degraded; <= RECOVER_US exits degraded back to healthy.
-        assert_eq!(p.record_sendinput_move(50_000, 4_200), None);
+        // Paired [Move, Button] NEVER probes when degraded and always moves with SetCursorPos.
+        assert_eq!(
+            p.choose(0, true, 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]),
+            WinMoveMethod::SetCursorPos
+        );
+        assert_eq!(
+            p.choose(
+                tetherly_core::BTN_LEFT,
+                true,
+                1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
+            ),
+            WinMoveMethod::SetCursorPos
+        );
+
+        // Failed probe (> RECOVER_US) stays degraded and advances backoff stage (15s -> 30s).
+        let t_probe1 = 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0];
+        assert_eq!(p.record_sendinput_move(50_000, t_probe1), None);
         assert!(p.is_degraded());
-        assert_eq!(p.record_sendinput_move(10_000, 7_200), Some(false));
-        assert!(!p.is_degraded());
-        assert_eq!(p.choose(0, 7_210), WinMoveMethod::SendInput);
-
-        // Single >=80ms stall immediately enters degraded mode.
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[1]);
         assert_eq!(
-            p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, 8_000),
+            p.choose(0, false, t_probe1 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]),
+            WinMoveMethod::SetCursorPos
+        );
+        assert_eq!(
+            p.choose(0, false, t_probe1 + WIN_SENDINPUT_PROBE_BACKOFF_MS[1]),
+            WinMoveMethod::SendInput
+        );
+
+        // Hysteresis: 1 fast probe passes, immediately allows verification moves,
+        // then 1 slow verification move resets recover_streak=0 and advances backoff (30s -> 60s).
+        let t_probe2 = t_probe1 + WIN_SENDINPUT_PROBE_BACKOFF_MS[1];
+        assert_eq!(p.record_sendinput_move(5_000, t_probe2), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.choose(0, false, t_probe2 + 8), WinMoveMethod::SendInput);
+        assert_eq!(p.record_sendinput_move(20_000, t_probe2 + 28), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[2]);
+        assert_eq!(
+            p.choose(0, false, t_probe2 + 36),
+            WinMoveMethod::SetCursorPos
+        );
+
+        // 3 consecutive fast moves exit degraded back to healthy.
+        let t_probe3 = t_probe2 + 28 + WIN_SENDINPUT_PROBE_BACKOFF_MS[2];
+        assert_eq!(p.choose(0, false, t_probe3), WinMoveMethod::SendInput);
+        assert_eq!(p.record_sendinput_move(8_000, t_probe3 + 1), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.choose(0, false, t_probe3 + 9), WinMoveMethod::SendInput);
+        assert_eq!(p.record_sendinput_move(8_000, t_probe3 + 10), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.choose(0, false, t_probe3 + 18), WinMoveMethod::SendInput);
+        assert_eq!(p.record_sendinput_move(8_000, t_probe3 + 19), Some(false));
+        assert!(!p.is_degraded());
+        assert_eq!(p.choose(0, false, t_probe3 + 30), WinMoveMethod::SendInput);
+
+        // Re-degrading within <60s of recovery advances backoff stage (60s -> 120s).
+        assert_eq!(
+            p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, t_probe3 + 5_000),
             Some(true)
         );
         assert!(p.is_degraded());
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[3]);
+
+        // Recover again, stay healthy >=60s -> probe_stage resets to 0.
+        let t_probe4 = t_probe3 + 5_000 + WIN_SENDINPUT_PROBE_BACKOFF_MS[3];
+        assert_eq!(p.record_sendinput_move(5_000, t_probe4), None);
+        assert_eq!(p.record_sendinput_move(5_000, t_probe4 + 8), None);
+        assert_eq!(p.record_sendinput_move(5_000, t_probe4 + 16), Some(false));
+        assert!(!p.is_degraded());
+        let t_healthy = t_probe4 + 16 + WIN_SENDINPUT_HEALTHY_RESET_MS;
+        assert_eq!(p.record_sendinput_move(4_000, t_healthy), None);
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[0]);
+        assert_eq!(
+            p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, t_healthy + 100),
+            Some(true)
+        );
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[0]);
+    }
+
+    #[test]
+    fn win_move_policy_drag_override_and_record_sendinput_other() {
+        assert!(drag_uses_set_cursor_pos_from_val(None));
+        assert!(drag_uses_set_cursor_pos_from_val(Some("0")));
+        assert!(drag_uses_set_cursor_pos_from_val(Some("false")));
+        assert!(!drag_uses_set_cursor_pos_from_val(Some("1")));
+        assert!(!drag_uses_set_cursor_pos_from_val(Some("true")));
+        assert!(!drag_uses_set_cursor_pos_from_val(Some(" TRUE ")));
+
+        let mut p = WinMoveInjectionPolicy::with_drag_uses_set_cursor_pos(false);
+        // An 885ms button_down stall immediately enters degraded mode and updates last_sendinput_ms.
+        assert_eq!(p.record_sendinput_other(885_000, 10_000), Some(true));
+        assert!(p.is_degraded());
+        // Free hover inside probe window uses SetCursorPos.
+        assert_eq!(p.choose(0, false, 10_500), WinMoveMethod::SetCursorPos);
+        // With explicit drag SendInput override, non-paired drag moves use SendInput,
+        // while paired [Move, Button] still uses SetCursorPos for Move.
+        assert_eq!(
+            p.choose(tetherly_core::BTN_LEFT, false, 10_500),
+            WinMoveMethod::SendInput
+        );
+        assert_eq!(
+            p.choose(tetherly_core::BTN_LEFT, true, 30_000),
+            WinMoveMethod::SetCursorPos
+        );
+
+        // Fast non-move SendInput while degraded must not postpone the scheduled probe move.
+        let t_probe = 10_000 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0];
+        assert_eq!(p.record_sendinput_other(1_000, t_probe - 1_000), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[0]);
+        assert_eq!(p.choose(0, false, t_probe), WinMoveMethod::SendInput);
+
+        // Slow non-move SendInput while mid-recovery resets recover_streak=0 and backs off.
+        assert_eq!(p.record_sendinput_move(5_000, t_probe), None);
+        assert_eq!(p.choose(0, false, t_probe + 8), WinMoveMethod::SendInput);
+        assert_eq!(p.record_sendinput_other(200_000, t_probe + 208), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[1]);
+        assert_eq!(
+            p.choose(0, false, t_probe + 220),
+            WinMoveMethod::SetCursorPos
+        );
+
+        // Fast button_down while degraded cannot exit degraded mode.
+        assert_eq!(p.record_sendinput_other(1_000, t_probe + 300), None);
+        assert!(p.is_degraded());
+
+        // Slow (> WIN_SENDINPUT_RECOVER_US) non-move SendInput pushes back the scheduled
+        // probe and advances probe stage.
+        let t_next_probe = t_probe + 208 + WIN_SENDINPUT_PROBE_BACKOFF_MS[1];
+        assert_eq!(p.record_sendinput_other(20_000, t_next_probe - 1_000), None);
+        assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[2]);
+        assert_eq!(
+            p.choose(0, false, t_next_probe),
+            WinMoveMethod::SetCursorPos
+        );
+        let t_probe2 = t_next_probe - 1_000 + WIN_SENDINPUT_PROBE_BACKOFF_MS[2];
+        assert_eq!(p.choose(0, false, t_probe2), WinMoveMethod::SendInput);
+
+        // Backoff caps at last stage (300_000 ms).
+        for i in 0..10u64 {
+            assert_eq!(p.record_sendinput_other(200_000, 100_000 + i * 1_000), None);
+        }
+        assert_eq!(
+            p.probe_interval_ms(),
+            *WIN_SENDINPUT_PROBE_BACKOFF_MS.last().unwrap()
+        );
+    }
+
+    #[test]
+    fn key_batch_modifier_and_degraded_callback_behave_cleanly() {
+        assert!(key_batch_has_modifier(&[
+            (0x43, false, 0),
+            (0xA2, false, 0)
+        ]));
+        assert!(key_batch_has_modifier(&[(0x10, true, 0)]));
+        assert!(key_batch_has_modifier(&[(0x5B, true, 0)]));
+        assert!(!key_batch_has_modifier(&[
+            (0x43, false, 0),
+            (0x41, true, 0)
+        ]));
+
+        static CB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CB_TEST_LOCK.lock().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = std::sync::Arc::clone(&events);
+        set_input_degraded_callback(std::sync::Arc::new(move |degraded| {
+            events_cb.lock().unwrap().push(degraded);
+        }));
+        notify_input_degraded_changed(true);
+        assert!(input_inject_degraded());
+        notify_input_degraded_changed(false);
+        assert!(!input_inject_degraded());
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
     }
 
     #[test]

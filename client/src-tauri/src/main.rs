@@ -171,18 +171,30 @@ impl BannerSwitchCache {
         Self(std::sync::atomic::AtomicU8::new(BANNER_UNKNOWN))
     }
     fn get(&self) -> u8 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.load(std::sync::atomic::Ordering::Acquire)
     }
     fn set(&self, enabled: bool) {
         self.0.store(
             if enabled { BANNER_ON } else { BANNER_OFF },
-            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Release,
         );
     }
     fn invalidate(&self) {
         self.0
-            .store(BANNER_UNKNOWN, std::sync::atomic::Ordering::Relaxed);
+            .store(BANNER_UNKNOWN, std::sync::atomic::Ordering::Release);
     }
+}
+
+fn spawn_banner_notification(app: AppHandle, notice: tray::Notice) {
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app
+            .notification()
+            .builder()
+            .title(notice.title)
+            .body(notice.body)
+            .show();
+    });
 }
 
 /// Metadata returned when local files are copied into `<data_dir>/send/ui/`
@@ -1894,15 +1906,7 @@ fn show_notice_if_enabled(app: &AppHandle, notice: tray::Notice) {
     let cached = app.state::<BannerSwitchCache>().get();
     match cached {
         BANNER_OFF => {}
-        BANNER_ON => {
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app
-                .notification()
-                .builder()
-                .title(notice.title)
-                .body(notice.body)
-                .show();
-        }
+        BANNER_ON => spawn_banner_notification(app.clone(), notice),
         _ => {
             let notify_app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1913,13 +1917,7 @@ fn show_notice_if_enabled(app: &AppHandle, notice: tray::Notice) {
                 );
                 notify_app.state::<BannerSwitchCache>().set(enabled);
                 if enabled {
-                    use tauri_plugin_notification::NotificationExt;
-                    let _ = notify_app
-                        .notification()
-                        .builder()
-                        .title(notice.title)
-                        .body(notice.body)
-                        .show();
+                    spawn_banner_notification(notify_app, notice);
                 }
             });
         }
@@ -2003,6 +2001,45 @@ fn run() {
                                 .emit_to(trayui::MAIN_LABEL, FULLSCREEN_CHANNEL, fs);
                     }
                 }
+                if let Ok(minimized) = window.is_minimized() {
+                    if trayui::sync_main_minimized(minimized) {
+                        let window_shown = window.is_visible().unwrap_or(true);
+                        let effective_visible = !minimized && window_shown;
+                        let app = window.app_handle();
+                        trayui::set_window_visible_cached(
+                            app,
+                            trayui::MAIN_LABEL,
+                            effective_visible,
+                        );
+                        #[cfg(windows)]
+                        if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
+                            traywin::set_webview2_state(&wv, effective_visible);
+                        }
+                        if effective_visible {
+                            if let Some(snap) = events::latest_snapshot_event() {
+                                let _ =
+                                    app.emit_to(trayui::MAIN_LABEL, events::EVENT_CHANNEL, snap);
+                            }
+                        }
+                    }
+                }
+            }
+            tauri::WindowEvent::Focused(true) if window.label() == trayui::MAIN_LABEL => {
+                if !window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(true) {
+                    let unminimized = trayui::sync_main_minimized(false);
+                    let became_visible = !trayui::is_main_window_visible();
+                    if unminimized || became_visible {
+                        let app = window.app_handle();
+                        trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, true);
+                        #[cfg(windows)]
+                        if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
+                            traywin::set_webview2_state(&wv, true);
+                        }
+                        if let Some(snap) = events::latest_snapshot_event() {
+                            let _ = app.emit_to(trayui::MAIN_LABEL, events::EVENT_CHANNEL, snap);
+                        }
+                    }
+                }
             }
             tauri::WindowEvent::CloseRequested { api, .. }
                 if trayui::hide_instead_of_close(window.label()) =>
@@ -2020,6 +2057,7 @@ fn run() {
                         MAIN_FULLSCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = app.emit_to(trayui::MAIN_LABEL, FULLSCREEN_CHANNEL, false);
                     }
+                    trayui::sync_main_minimized(false);
                     trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, false);
                     #[cfg(windows)]
                     if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
@@ -2528,7 +2566,7 @@ fn main() {
         Some((_, file)) => tracing_subscriber::fmt()
             .with_env_filter(filter())
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(shelllog::NonBlockingLogWriter::new(file))
             .init(),
         None => tracing_subscriber::fmt()
             .with_env_filter(filter())

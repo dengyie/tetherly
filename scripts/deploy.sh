@@ -207,9 +207,20 @@ ps_quote() {
 }
 
 win_ps() {
-    local ps="$1" b64
-    b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
-    ssh -n "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" | LC_ALL=C tr -d '\r'
+    local ps="$1" b64 bootstrap_b64 err_file out rc=0
+    bootstrap_b64='JgAgACgAWwBzAGMAcgBpAHAAdABiAGwAbwBjAGsAXQA6ADoAQwByAGUAYQB0AGUAKABbAFQAZQB4AHQALgBFAG4AYwBvAGQAaQBuAGcAXQA6ADoAVQBUAEYAOAAuAEcAZQB0AFMAdAByAGkAbgBnACgAWwBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKABbAEMAbwBuAHMAbwBsAGUAXQA6ADoASQBuAC4AUgBlAGEAZABUAG8ARQBuAGQAKAApAC4AVAByAGkAbQAoACkAKQApACkAKQA='
+    b64=$(printf '%s' "$ps" | base64 | LC_ALL=C tr -d '\r\n')
+    err_file=$(mktemp)
+    if ! out=$(printf '%s\n' "$b64" | ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${bootstrap_b64}" 2>"$err_file"); then
+        rc=$?
+        [ -s "$err_file" ] && cat "$err_file" >&2
+        rm -f "$err_file"
+        return "$rc"
+    fi
+    rm -f "$err_file"
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | LC_ALL=C tr -d '\r'
+    fi
 }
 
 snapshot_protected_processes() {
@@ -317,57 +328,85 @@ function Test-NoReparseChain([string]$p) {
     }
 }
 
-function Set-SysAdminAcl([string]$dirPath, $sysSid, $adminSid, $curOwner) {
+function New-SysAdminAcl($sysSid, $adminSid) {
     $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
     $newAcl.SetAccessRuleProtection($true, $false)
-    if ($curOwner -ne $sysSid -and $curOwner -ne $adminSid) { $newAcl.SetOwner($adminSid) }
     $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $prop = [System.Security.AccessControl.PropagationFlags]::None
     $allow = [System.Security.AccessControl.AccessControlType]::Allow
     $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
     $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
-    Set-Acl -LiteralPath $dirPath -AclObject $newAcl
+    return $newAcl
+}
+
+function Set-SysAdminDaclInPlace([string]$dirPath, $sysSid, $adminSid) {
+    Test-NoReparseChain $dirPath
+    $item = Get-Item -LiteralPath $dirPath -Force
+    if (-not $item.PSIsContainer) {
+        throw "Refusing non-directory at system path: $dirPath"
+    }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system directory: $dirPath"
+    }
+    $curAcl = Get-Acl -LiteralPath $dirPath
+    $curOwner = $curAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($curOwner -ne $sysSid -and $curOwner -ne $adminSid) {
+        throw "Refusing untrusted owner ($curOwner) at system directory: $dirPath"
+    }
+    [IO.Directory]::SetAccessControl($dirPath, (New-SysAdminAcl $sysSid $adminSid))
 }
 
 if ($isSystem) {
     $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { 'C:\ProgramData' }
     $updatesDir = Join-Path $progData 'Tetherly\updates'
     $parentDir = Split-Path -Parent $updatesDir
-    Test-NoReparseChain $parentDir
-    $parentCreated = $false
-    if (-not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null; $parentCreated = $true }
-    if ((Get-Item -LiteralPath $parentDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing reparse point at system parent directory: $parentDir"
-    }
     $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
     $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    Test-NoReparseChain $parentDir
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        [IO.Directory]::CreateDirectory($parentDir, (New-SysAdminAcl $sysSid $adminSid)) | Out-Null
+    }
+    $parentItem = Get-Item -LiteralPath $parentDir -Force
+    if (-not $parentItem.PSIsContainer) {
+        throw "Refusing non-directory at system parent path: $parentDir"
+    }
+    if ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system parent directory: $parentDir"
+    }
     $pAcl = Get-Acl -LiteralPath $parentDir
     $pOwner = $pAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $pDirty = $parentCreated -or ($pOwner -ne $sysSid -and $pOwner -ne $adminSid)
-    if (-not $pDirty) {
-        foreach ($rule in $pAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $rule.IdentityReference -ne $sysSid -and $rule.IdentityReference -ne $adminSid) {
-                if (($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or
-                    ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
-                    $pDirty = $true; break
-                }
+    if ($pOwner -ne $sysSid -and $pOwner -ne $adminSid) {
+        throw "Refusing untrusted owner ($pOwner) at system parent directory: $parentDir"
+    }
+    $writeOrGenericRights = ([int][System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership') -bor 0x50000000
+    $pDirty = $false
+    foreach ($rule in $pAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $rule.IdentityReference -ne $sysSid -and $rule.IdentityReference -ne $adminSid) {
+            if ((([int]$rule.FileSystemRights -band $writeOrGenericRights) -ne 0) -or
+                ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
+                $pDirty = $true; break
             }
         }
     }
-    if ($pDirty) { Set-SysAdminAcl $parentDir $sysSid $adminSid $pOwner }
+    if ($pDirty) { Set-SysAdminDaclInPlace $parentDir $sysSid $adminSid }
 
-    $created = $false
+    Test-NoReparseChain $updatesDir
     if (-not (Test-Path -LiteralPath $updatesDir)) {
-        New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
-        $created = $true
+        [IO.Directory]::CreateDirectory($updatesDir, (New-SysAdminAcl $sysSid $adminSid)) | Out-Null
     }
     $item = Get-Item -LiteralPath $updatesDir -Force
+    if (-not $item.PSIsContainer) {
+        throw "Refusing non-directory at system updates path: $updatesDir"
+    }
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing reparse point at system updates directory: $updatesDir"
     }
     $acl = Get-Acl -LiteralPath $updatesDir
     $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $needsHardening = $created -or ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) -or (-not $acl.AreAccessRulesProtected)
+    if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
+        throw "Refusing untrusted owner ($ownerSid) at system updates directory: $updatesDir"
+    }
+    $needsHardening = (-not $acl.AreAccessRulesProtected)
     if (-not $needsHardening) {
         foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
             if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
@@ -378,7 +417,7 @@ if ($isSystem) {
             }
         }
     }
-    if ($needsHardening) { Set-SysAdminAcl $updatesDir $sysSid $adminSid $ownerSid }
+    if ($needsHardening) { Set-SysAdminDaclInPlace $updatesDir $sysSid $adminSid }
 
     if ($d) {
         $liveVer = $null
@@ -618,7 +657,7 @@ deploy_mac() {
     }
 
     echo "==> Packaging /Applications/Tetherly.app with stable Designated Requirement..."
-    if ! "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" "${VIEWER_ARGS[@]}" "${TAG_ARGS[@]}" --restart; then
+    if ! "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" ${VIEWER_ARGS[@]+"${VIEWER_ARGS[@]}"} ${TAG_ARGS[@]+"${TAG_ARGS[@]}"} --restart; then
         if ! curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
             rollback_mac_app "package-macos-app.sh failed and local daemon is unhealthy."
         fi
@@ -806,7 +845,37 @@ deploy_windows() {
         done
         if [ "$READY" != "true" ]; then
             echo "FATAL: replacement readiness failed; restoring old daemon binary." >&2
-            win_ps "\$exe=${PS_OLD_EXE}; Stop-Process -Name tetherly -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \$old=Get-ChildItem (Split-Path \$exe) -Filter 'tetherly.exe.old.*' | Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath \$_.FullName).Hash.ToLowerInvariant() -eq ${PS_OLD_SHA256} } | Select-Object -First 1; if (-not \$old) { throw 'matching rollback binary backup not found' }; Move-Item -LiteralPath \$old.FullName -Destination \$exe -Force; Start-ScheduledTask -TaskName TetherlySystemLauncher" || {
+            ROLLBACK_PS="\$ErrorActionPreference='Stop'; \$exe=${PS_OLD_EXE}; \$wantSha=${PS_OLD_SHA256};"$'\n'$(cat <<'PS1'
+$alreadyRestored = (Test-Path -LiteralPath $exe -PathType Leaf) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant() -eq $wantSha)
+$old = $null
+if (-not $alreadyRestored) {
+    $old = Get-ChildItem -LiteralPath (Split-Path -Parent $exe) -Filter 'tetherly.exe.old.*' -ErrorAction SilentlyContinue |
+        Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant() -eq $wantSha } |
+        Select-Object -First 1
+    if (-not $old) { throw 'matching rollback binary backup not found' }
+}
+Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+for ($w = 0; $w -lt 25 -and @(Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue).Count -gt 0; $w++) {
+    Start-Sleep -Milliseconds 200
+}
+if (@(Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue).Count -gt 0) {
+    throw 'tetherly process did not exit within 5s before rollback swap'
+}
+if (-not $alreadyRestored) {
+    Move-Item -LiteralPath $old.FullName -Destination $exe -Force
+}
+$task = Get-ScheduledTask -TaskName 'TetherlySystemLauncher' -ErrorAction SilentlyContinue
+if (-not $task) { $task = Get-ScheduledTask -TaskName 'TetherlyDaemon' -ErrorAction SilentlyContinue }
+if ($task) {
+    Start-ScheduledTask -TaskName $task.TaskName
+} elseif (Get-Service -Name 'TetherlyDaemon' -ErrorAction SilentlyContinue) {
+    Start-Service -Name 'TetherlyDaemon'
+} else {
+    throw 'neither TetherlySystemLauncher nor TetherlyDaemon found for rollback restart'
+}
+PS1
+)
+            win_ps "$ROLLBACK_PS" || {
                 echo "FATAL: automatic rollback command failed; old binary backup may need operator restoration." >&2
                 exit 4
             }

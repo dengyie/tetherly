@@ -120,7 +120,10 @@ pub struct ActiveSession {
 const OUTBOX_RETAIN: usize = 512 * 1024;
 
 /// Maximum number of old-transport frames buffered while awaiting a rekey reply.
+/// Sized to tolerate high-rate (e.g. 60fps screen + FEC + audio) bursts across
+/// at least one RTT while waiting for the peer's `TAG_REKEY` response.
 const MAX_REKEY_PENDING_FRAMES: usize = 4096;
+
 /// Maximum total bytes of old-transport frames buffered while awaiting a rekey reply.
 const MAX_REKEY_PENDING_BYTES: usize = 32 * 1024 * 1024;
 
@@ -150,6 +153,7 @@ struct RekeyContext {
 /// responder commits `m2` and swaps transports in one synchronous step.
 struct RekeyInFlight {
     hs: NoiseHandshake,
+    started: tokio::time::Instant,
 }
 
 impl ActiveSession {
@@ -242,30 +246,56 @@ impl ActiveSession {
         if !self.outbox.is_empty() {
             self.flush_outbox_bounded().await?;
         }
-        if self.rekey_due(unix_now()) {
-            self.drive_rekey().await?;
+        // Frames the peer sent under the old transport while a rekey was
+        // buffered by `send_inner` are already decrypted and ordered; deliver
+        // them first.
+        if let Some(frame) = self.pop_pending() {
+            if !self.replay.check_and_record(frame.msg_id) {
+                return Err(NetError::Replay);
+            }
+            return Ok(frame);
+        }
+        // Decouple `recv_inner` from blocking on `m2`: if we are the Noise
+        // initiator and a rekey is due, commit + flush `m1` into `rekey_state`
+        // now, then keep delivering old-transport `TAG_DATA` frames directly
+        // until `TAG_REKEY` (`m2`) arrives from the responder.
+        if self.rekey.we_initiate_noise && self.rekey_due(unix_now()) {
+            self.start_rekey_initiator().await?;
         }
         let frame = loop {
-            // Frames the peer sent under the old transport while a rekey was
-            // in flight are already decrypted and ordered; deliver them first.
-            if let Some(frame) = self.pop_pending() {
-                break frame;
-            }
-            let (tag, body) = self.tagged_reader.read_tagged(&mut self.reader).await?;
+            let (tag, body) = if let Some(inflight) = self.rekey_state.as_ref() {
+                let remaining = HANDSHAKE_TIMEOUT.saturating_sub(inflight.started.elapsed());
+                if remaining.is_zero() {
+                    return Err(NetError::Timeout);
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    self.tagged_reader.read_tagged(&mut self.reader),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => return Err(NetError::Timeout),
+                }
+            } else {
+                self.tagged_reader.read_tagged(&mut self.reader).await?
+            };
             match tag {
                 TAG_DATA => {
                     let plain = self.transport.decrypt(&body)?;
                     break InnerFrame::decode(&plain)?;
                 }
                 TAG_REKEY => {
-                    if self.rekey.we_initiate_noise {
+                    if let Some(inflight) = self.rekey_state.take() {
+                        self.complete_rekey_initiator(inflight, &body)?;
+                    } else if !self.rekey.we_initiate_noise {
+                        // Only the initiator starts a rekey, so an inbound
+                        // handshake message reaches us exclusively as `m1`.
+                        self.accept_rekey_start(body).await?;
+                    } else {
                         return Err(NetError::Handshake);
                     }
-                    // Only the initiator starts a rekey, so an inbound
-                    // handshake message reaches us exclusively as `m1`.
-                    self.accept_rekey_start(body).await?;
-                    // `m2` is on the wire; loop to read the first frame under
-                    // the new transport.
+                    // New transport is active; loop to read the next frame.
                 }
                 _ => return Err(NetError::Handshake),
             }
@@ -301,28 +331,62 @@ impl ActiveSession {
         Ok(Some(frame))
     }
 
-    /// Advance an in-band rekey if the transport is due, and run it to
-    /// completion. Cancellation-safe: `m1` is committed to the outbox and the
-    /// handshake parked in `self.rekey_state` before any await.
-    async fn drive_rekey(&mut self) -> Result<(), NetError> {
+    /// Initiator: start an in-band rekey if one isn't already in flight and
+    /// flush `m1` onto the wire. Cancellation-safe (`m1` stays in `outbox` and
+    /// handshake state stays in `rekey_state`).
+    async fn start_rekey_initiator(&mut self) -> Result<(), NetError> {
         if self.rekey_state.is_none() {
-            if !self.rekey.we_initiate_noise {
-                // The responder never starts a rekey; it waits for the
-                // initiator's `m1`. Reusing a spent transport for one more
-                // frame is harmless — only the initiator's counter gates the
-                // boundary.
-                return Ok(());
-            }
             let p = prologue(&self.rekey.local_hello, &self.rekey.remote_hello)?;
             let mut hs =
                 NoiseHandshake::initiator(&self.rekey.identity, &self.rekey.remote_n_pk, &p)?;
             let m1 = hs.write_message(b"")?;
             self.queue_tagged(TAG_REKEY, &m1)?;
-            self.rekey_state = Some(RekeyInFlight { hs });
+            self.rekey_state = Some(RekeyInFlight {
+                hs,
+                started: tokio::time::Instant::now(),
+            });
+        }
+        self.flush_outbox_bounded().await
+    }
+
+    fn complete_rekey_initiator(
+        &mut self,
+        mut inflight: RekeyInFlight,
+        body: &[u8],
+    ) -> Result<(), NetError> {
+        inflight.hs.read_message(body)?;
+        if !inflight.hs.is_handshake_finished() {
+            return Err(NetError::Handshake);
+        }
+        let mut transport = inflight.hs.into_transport()?;
+        transport.set_started(unix_now());
+        self.transport = transport;
+        debug!(peer = %self.peer_id, "noise rekey complete (initiator)");
+        Ok(())
+    }
+
+    /// Advance an in-band rekey if the transport is due, and run it to
+    /// completion. Cancellation-safe: `m1` is committed to the outbox and the
+    /// handshake parked in `self.rekey_state` before any await.
+    async fn drive_rekey(&mut self) -> Result<(), NetError> {
+        if self.rekey_state.is_none() && !self.rekey.we_initiate_noise {
+            // The responder never starts a rekey; it waits for the
+            // initiator's `m1`. Reusing a spent transport for one more
+            // frame is harmless — only the initiator's counter gates the
+            // boundary.
+            return Ok(());
         }
         // `m1` must be on the wire before waiting for the reply.
-        self.flush_outbox_bounded().await?;
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.await_rekey_reply()).await {
+        self.start_rekey_initiator().await?;
+        let remaining = self
+            .rekey_state
+            .as_ref()
+            .map(|s| HANDSHAKE_TIMEOUT.saturating_sub(s.started.elapsed()))
+            .unwrap_or(HANDSHAKE_TIMEOUT);
+        if remaining.is_zero() {
+            return Err(NetError::Timeout);
+        }
+        match tokio::time::timeout(remaining, self.await_rekey_reply()).await {
             Ok(res) => res,
             Err(_) => Err(NetError::Timeout),
         }
@@ -336,16 +400,8 @@ impl ActiveSession {
             let (tag, body) = self.tagged_reader.read_tagged(&mut self.reader).await?;
             match tag {
                 TAG_REKEY => {
-                    let mut inflight = self.rekey_state.take().expect("rekey in flight");
-                    inflight.hs.read_message(&body)?;
-                    if !inflight.hs.is_handshake_finished() {
-                        return Err(NetError::Handshake);
-                    }
-                    let mut transport = inflight.hs.into_transport()?;
-                    transport.set_started(unix_now());
-                    self.transport = transport;
-                    debug!(peer = %self.peer_id, "noise rekey complete (initiator)");
-                    return Ok(());
+                    let inflight = self.rekey_state.take().expect("rekey in flight");
+                    return self.complete_rekey_initiator(inflight, &body);
                 }
                 TAG_DATA => {
                     // Old-transport frame racing ahead of the peer's `m2`:
@@ -866,6 +922,7 @@ pub async fn serve_pong_once(session: &mut ActiveSession) -> Result<(), NetError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::write_tagged;
     use tokio::net::TcpListener;
 
     fn test_cfg(seed: u8, name: &str) -> SessionConfig {
@@ -935,6 +992,177 @@ mod tests {
         let reply = sess.recv_inner().await.unwrap();
         assert_eq!(reply.ty, TYPE_PONG);
         assert_eq!(decode_unix_ms(&reply.payload), Some(9_999));
+
+        server.await.unwrap();
+    }
+
+    async fn trusted_raw_responder(
+        stream: TcpStream,
+        server_id: &Identity,
+        server_hello: &Hello,
+    ) -> (
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+        NoiseTransport,
+        Hello,
+    ) {
+        let (mut reader, mut writer) = stream.into_split();
+        let client_bytes = read_len_prefixed(&mut reader).await.unwrap();
+        let client_hello = Hello::from_bytes(&client_bytes).unwrap();
+        write_len_prefixed(&mut writer, &server_hello.to_canonical_bytes().unwrap())
+            .await
+            .unwrap();
+
+        let p = prologue(server_hello, &client_hello).unwrap();
+        let mut hs = NoiseHandshake::responder(server_id, &p).unwrap();
+        let m1 = read_len_prefixed(&mut reader).await.unwrap();
+        hs.read_message(&m1).unwrap();
+        let m2 = hs.write_message(b"").unwrap();
+        write_len_prefixed(&mut writer, &m2).await.unwrap();
+        (reader, writer, hs.into_transport().unwrap(), client_hello)
+    }
+
+    #[tokio::test]
+    async fn send_survives_over_300_inflight_data_frames_across_rekey() {
+        let server_cfg = test_cfg(0x91, "srv");
+        let server_hello = server_cfg
+            .identity
+            .hello("srv", "linux", &["notify", "screen"]);
+        let client_cfg = test_cfg(0x92, "cli");
+        {
+            let mut store = client_cfg.trust.lock().unwrap();
+            commit_trust(
+                &mut *store,
+                &server_hello,
+                SystemClock.unix_ms(),
+                "srv".into(),
+            )
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = server_cfg.identity.clone();
+        let server_hello_bg = server_hello.clone();
+        let client_n_pk = *client_cfg.identity.n_pk();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut r, mut w, mut tr, server_client_hello) =
+                trusted_raw_responder(stream, &server_id, &server_hello_bg).await;
+            let mut tr_reader = TaggedReader::new();
+
+            // Wait for initiator's rekey m1, then pump 400 old-transport DATA frames before m2.
+            let (tag, m1) = tr_reader.read_tagged(&mut r).await.unwrap();
+            assert_eq!(tag, TAG_REKEY);
+            for i in 1..=400u64 {
+                let mut f = ping(i);
+                f.msg_id = i;
+                let ct = tr.encrypt(&f.encode().unwrap()).unwrap();
+                write_tagged(&mut w, TAG_DATA, &ct).await.unwrap();
+            }
+
+            let p = prologue(&server_hello_bg, &server_client_hello).unwrap();
+            let mut hs = NoiseHandshake::responder(&server_id, &p).unwrap();
+            hs.read_message(&m1).unwrap();
+            assert_eq!(hs.remote_static(), Some(client_n_pk.as_slice()));
+            let m2 = hs.write_message(b"").unwrap();
+            let mut new_tr = hs.into_transport().unwrap();
+            write_tagged(&mut w, TAG_REKEY, &m2).await.unwrap();
+
+            // Read client's post-rekey frame under the new transport and reply under new transport.
+            let (tag, body) = tr_reader.read_tagged(&mut r).await.unwrap();
+            assert_eq!(tag, TAG_DATA);
+            let plain = new_tr.decrypt(&body).unwrap();
+            let post_req = InnerFrame::decode(&plain).unwrap();
+            assert_eq!(post_req.ty, TYPE_PING);
+
+            let mut ack = pong(999);
+            ack.msg_id = 401;
+            let ack_ct = new_tr.encrypt(&ack.encode().unwrap()).unwrap();
+            write_tagged(&mut w, TAG_DATA, &ack_ct).await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut sess = dial_session(stream, addr, &client_cfg).await.unwrap();
+        sess.debug_force_rekey_due();
+        sess.send_inner(ping(999)).await.unwrap();
+
+        for expected in 1..=400u64 {
+            let f = sess.recv_inner().await.unwrap();
+            assert_eq!(f.ty, TYPE_PING);
+            assert_eq!(decode_unix_ms(&f.payload), Some(expected));
+        }
+        let reply = sess.recv_inner().await.unwrap();
+        assert_eq!(reply.ty, TYPE_PONG);
+        assert_eq!(decode_unix_ms(&reply.payload), Some(999));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_delivers_over_300_inflight_data_frames_while_rekey_completes() {
+        let server_cfg = test_cfg(0x95, "srv2");
+        let server_hello = server_cfg
+            .identity
+            .hello("srv2", "linux", &["notify", "screen"]);
+        let client_cfg = test_cfg(0x96, "cli2");
+        {
+            let mut store = client_cfg.trust.lock().unwrap();
+            commit_trust(
+                &mut *store,
+                &server_hello,
+                SystemClock.unix_ms(),
+                "srv2".into(),
+            )
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = server_cfg.identity.clone();
+        let server_hello_bg = server_hello.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut r, mut w, mut tr, server_client_hello) =
+                trusted_raw_responder(stream, &server_id, &server_hello_bg).await;
+            let mut tr_reader = TaggedReader::new();
+
+            let (tag, m1) = tr_reader.read_tagged(&mut r).await.unwrap();
+            assert_eq!(tag, TAG_REKEY);
+            for i in 1..=400u64 {
+                let mut f = ping(i);
+                f.msg_id = i;
+                let ct = tr.encrypt(&f.encode().unwrap()).unwrap();
+                write_tagged(&mut w, TAG_DATA, &ct).await.unwrap();
+            }
+
+            let p = prologue(&server_hello_bg, &server_client_hello).unwrap();
+            let mut hs = NoiseHandshake::responder(&server_id, &p).unwrap();
+            hs.read_message(&m1).unwrap();
+            let m2 = hs.write_message(b"").unwrap();
+            let mut new_tr = hs.into_transport().unwrap();
+            write_tagged(&mut w, TAG_REKEY, &m2).await.unwrap();
+
+            let mut after = pong(777);
+            after.msg_id = 401;
+            let after_ct = new_tr.encrypt(&after.encode().unwrap()).unwrap();
+            write_tagged(&mut w, TAG_DATA, &after_ct).await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut sess = dial_session(stream, addr, &client_cfg).await.unwrap();
+        sess.debug_force_rekey_due();
+
+        for expected in 1..=400u64 {
+            let f = sess.recv_inner().await.unwrap();
+            assert_eq!(f.ty, TYPE_PING);
+            assert_eq!(decode_unix_ms(&f.payload), Some(expected));
+        }
+        let after = sess.recv_inner().await.unwrap();
+        assert_eq!(after.ty, TYPE_PONG);
+        assert_eq!(decode_unix_ms(&after.payload), Some(777));
 
         server.await.unwrap();
     }

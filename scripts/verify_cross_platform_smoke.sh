@@ -103,14 +103,26 @@ ps_quote() {
     printf "'%s'" "${1//$sq/$dsq}"
 }
 
-# Windows SSH aliases can use different default shells. Send PowerShell as an
-# encoded UTF-16LE command so the remote shell cannot expand `$variables` or
-# reinterpret nested quotes before PowerShell receives the script.
+# Windows SSH aliases can use different default shells. Pipe UTF-8 Base64 over
+# stdin into a tiny fixed UTF-16LE -EncodedCommand bootstrap so large scripts
+# never exceed the Windows cmd.exe 8,191-character command-line limit and
+# `$variables` / nested quotes never get expanded by the remote shell.
 remote_ps() {
-    local script="$1" encoded
-    encoded=$(printf '%s' "$script" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
-    ssh -n -o ConnectTimeout=5 "${REMOTE_HOST}" \
-        "powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}" | LC_ALL=C tr -d '\r'
+    local script="$1" encoded bootstrap_b64 err_file out rc=0
+    bootstrap_b64='JgAgACgAWwBzAGMAcgBpAHAAdABiAGwAbwBjAGsAXQA6ADoAQwByAGUAYQB0AGUAKABbAFQAZQB4AHQALgBFAG4AYwBvAGQAaQBuAGcAXQA6ADoAVQBUAEYAOAAuAEcAZQB0AFMAdAByAGkAbgBnACgAWwBDAG8AbgB2AGUAcgB0AF0AOgA6AEYAcgBvAG0AQgBhAHMAZQA2ADQAUwB0AHIAaQBuAGcAKABbAEMAbwBuAHMAbwBsAGUAXQA6ADoASQBuAC4AUgBlAGEAZABUAG8ARQBuAGQAKAApAC4AVAByAGkAbQAoACkAKQApACkAKQA='
+    encoded=$(printf '%s' "$script" | base64 | LC_ALL=C tr -d '\r\n')
+    err_file=$(mktemp)
+    if ! out=$(printf '%s\n' "$encoded" | ssh -o ConnectTimeout=5 "${REMOTE_HOST}" \
+        "powershell -NoProfile -NonInteractive -EncodedCommand ${bootstrap_b64}" 2>"$err_file"); then
+        rc=$?
+        [ -s "$err_file" ] && cat "$err_file" >&2
+        rm -f "$err_file"
+        return "$rc"
+    fi
+    rm -f "$err_file"
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" | LC_ALL=C tr -d '\r'
+    fi
 }
 
 WIN_DATA_DIR="${WIN_DATA_DIR:-${TETHERLY_WIN_DATA_DIR:-}}"

@@ -10,6 +10,8 @@
 //! `{seq, type, data}` and are re-emitted verbatim as JSON.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -229,35 +231,149 @@ const BACKOFF_MS: [u64; 4] = [1000, 2000, 5000, 10000];
 const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
+static TRAY_DIRTY: AtomicBool = AtomicBool::new(false);
+static LATEST_SNAPSHOT: Mutex<Option<WireEvent>> = Mutex::new(None);
+
+/// Events whose updates affect `"tray-panel"` state and therefore mark
+/// `TRAY_DIRTY` when received while `"tray-panel"` is hidden.
+pub fn is_tray_relevant_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "snapshot"
+            | "input.changed"
+            | "device.updated"
+            | "device.removed"
+            | "system.changed"
+            | "transfers.changed"
+            | "settings.changed"
+            | "pairing.changed"
+            | "invalidated"
+    )
+}
+
+#[allow(dead_code)]
+pub fn mark_tray_dirty() {
+    TRAY_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn take_tray_dirty() -> bool {
+    TRAY_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+#[allow(dead_code)]
+pub fn is_tray_dirty() -> bool {
+    TRAY_DIRTY.load(Ordering::Acquire)
+}
+
+pub fn latest_snapshot_event() -> Option<WireEvent> {
+    LATEST_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_snapshot_cache() {
+    if let Ok(mut guard) = LATEST_SNAPSHOT.lock() {
+        *guard = None;
+    }
+}
+
+fn update_snapshot_cache_in(slot: &Mutex<Option<WireEvent>>, ev: &WireEvent) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match ev.ty.as_str() {
+        "snapshot" => {
+            *guard = Some(ev.clone());
+        }
+        "system.changed" => {
+            if let Some(ref mut snap) = *guard {
+                if let Some(obj) = snap.data.as_object_mut() {
+                    obj.insert("system".to_string(), ev.data.clone());
+                    snap.seq = ev.seq;
+                }
+            }
+        }
+        "pairing.changed" => {
+            if let Some(ref mut snap) = *guard {
+                if let Some(obj) = snap.data.as_object_mut() {
+                    obj.insert("pairing".to_string(), ev.data.clone());
+                    snap.seq = ev.seq;
+                }
+            }
+        }
+        "input.changed" => {
+            if let Some(ref mut snap) = *guard {
+                if let Some(obj) = snap.data.as_object_mut() {
+                    obj.insert("input".to_string(), ev.data.clone());
+                    snap.seq = ev.seq;
+                }
+            }
+        }
+        "device.updated" => {
+            if let Some(ref mut snap) = *guard {
+                let src = ev.data.get("device").unwrap_or(&ev.data);
+                if let Some(id) = src.get("id").and_then(|v| v.as_str()) {
+                    if let Some(devs) = snap.data.get_mut("devices").and_then(|v| v.as_array_mut())
+                    {
+                        if let Some(existing) = devs
+                            .iter_mut()
+                            .find(|d| d.get("id").and_then(|v| v.as_str()) == Some(id))
+                        {
+                            *existing = src.clone();
+                        } else {
+                            devs.push(src.clone());
+                        }
+                        snap.seq = ev.seq;
+                    }
+                }
+            }
+        }
+        "device.removed" => {
+            if let Some(ref mut snap) = *guard {
+                if let Some(id) = ev.data.get("id").and_then(|v| v.as_str()) {
+                    if let Some(devs) = snap.data.get_mut("devices").and_then(|v| v.as_array_mut())
+                    {
+                        devs.retain(|d| d.get("id").and_then(|v| v.as_str()) != Some(id));
+                        snap.seq = ev.seq;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_sse_frame_in(
+    dirty: &AtomicBool,
+    snap: &Mutex<Option<WireEvent>>,
+    tray_visible: bool,
+    ev: &WireEvent,
+) {
+    update_snapshot_cache_in(snap, ev);
+    if !tray_visible && is_tray_relevant_event(&ev.ty) {
+        dirty.store(true, Ordering::Release);
+    }
+}
+
 /// Whether an SSE frame of `event_type` should be forwarded to window `label`.
-/// Keeps hidden `"tray-panel"` subscribed ONLY to tray-relevant state frames so
-/// noisy diagnostics/activity/layout events never wake its WebView while hidden.
-pub fn should_forward_event_to_window(label: &str, visible: bool, event_type: &str) -> bool {
+/// Hidden windows (including hidden `"tray-panel"` and minimized `"main"`)
+/// never receive live SSE wakeups; hidden `"tray-panel"` marks `TRAY_DIRTY`
+/// instead and re-syncs when shown.
+pub fn should_forward_event_to_window(label: &str, visible: bool, _event_type: &str) -> bool {
     if label == "drag-badge" {
         return false;
-    }
-    if label == crate::trayui::TRAY_PANEL_LABEL {
-        if visible {
-            return true;
-        }
-        return matches!(
-            event_type,
-            "snapshot"
-                | "device.updated"
-                | "device.removed"
-                | "input.changed"
-                | "system.changed"
-                | "pairing.changed"
-                | "transfers.changed"
-                | "settings.changed"
-        );
     }
     visible
 }
 
 fn emit_to_visible(app: &AppHandle, channel: &str, ev: &WireEvent) {
+    let tray_visible = crate::trayui::is_window_visible_cached(crate::trayui::TRAY_PANEL_LABEL);
+    record_sse_frame_in(&TRAY_DIRTY, &LATEST_SNAPSHOT, tray_visible, ev);
     for label in app.webview_windows().keys() {
-        let visible = crate::trayui::is_window_visible_cached(label);
+        let visible = if label == crate::trayui::TRAY_PANEL_LABEL {
+            tray_visible
+        } else {
+            crate::trayui::is_window_visible_cached(label)
+        };
         if should_forward_event_to_window(label, visible, &ev.ty) {
             let _ = app.emit_to(label, channel, ev.clone());
         }
@@ -378,6 +494,7 @@ pub async fn run<T, L, F>(
                 let reason = end.reason();
                 let err_msg = end.message().to_string();
                 tracing::warn!(?reason, error = %err_msg, "SSE link offline");
+                clear_snapshot_cache();
                 cell.set_detail(LinkState::Offline, Some(reason), Some(err_msg));
                 on_link(&app, LinkState::Offline);
                 emit_to_all_windows(&app, LINK_CHANNEL, &LinkState::Offline);
@@ -845,9 +962,9 @@ mod tests {
     }
 
     #[test]
-    fn hidden_tray_panel_whitelists_only_tray_events() {
+    fn hidden_tray_panel_and_hidden_main_never_receive_live_sse_frames() {
         let panel = crate::trayui::TRAY_PANEL_LABEL;
-        for allowed in [
+        for event_type in [
             "snapshot",
             "device.updated",
             "device.removed",
@@ -856,25 +973,19 @@ mod tests {
             "pairing.changed",
             "transfers.changed",
             "settings.changed",
-        ] {
-            assert!(
-                should_forward_event_to_window(panel, false, allowed),
-                "hidden tray-panel must receive {allowed}"
-            );
-        }
-        for filtered in [
+            "invalidated",
             "diagnostic",
             "activity.changed",
             "inbox.changed",
             "layout.changed",
         ] {
             assert!(
-                !should_forward_event_to_window(panel, false, filtered),
-                "hidden tray-panel must filter {filtered}"
+                !should_forward_event_to_window(panel, false, event_type),
+                "hidden tray-panel must NOT forward {event_type}"
             );
             assert!(
-                should_forward_event_to_window(panel, true, filtered),
-                "visible tray-panel receives {filtered}"
+                should_forward_event_to_window(panel, true, event_type),
+                "visible tray-panel receives {event_type}"
             );
         }
         assert!(!should_forward_event_to_window(
@@ -884,6 +995,82 @@ mod tests {
         ));
         assert!(!should_forward_event_to_window("main", false, "snapshot"));
         assert!(should_forward_event_to_window("main", true, "diagnostic"));
+    }
+
+    #[test]
+    fn hidden_tray_dirty_and_snapshot_cache_track_incremental_updates() {
+        let dirty = AtomicBool::new(false);
+        let snap = Mutex::new(None);
+
+        // Non-tray events while hidden do NOT dirty the tray.
+        let diag = WireEvent {
+            seq: 1,
+            ty: "diagnostic".into(),
+            data: serde_json::json!({"kind": "log_line"}),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &diag);
+        assert!(!dirty.load(Ordering::Acquire));
+
+        // Initial snapshot caches and marks tray dirty when hidden.
+        let initial = WireEvent {
+            seq: 2,
+            ty: "snapshot".into(),
+            data: serde_json::json!({
+                "system": {"name": "Desk"},
+                "devices": [{"id": "d1", "name": "Mac", "online": false}],
+                "pairing": {"pin_active": false},
+                "input": {"seat": "local", "peer": null}
+            }),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &initial);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        // Incremental core updates fold into cached snapshot even while visible/hidden.
+        let input_ev = WireEvent {
+            seq: 3,
+            ty: "input.changed".into(),
+            data: serde_json::json!({"seat": "remote", "peer": "d1"}),
+        };
+        record_sse_frame_in(&dirty, &snap, true, &input_ev);
+        assert!(!dirty.load(Ordering::Acquire), "visible tray stays clean");
+
+        let dev_up = WireEvent {
+            seq: 4,
+            ty: "device.updated".into(),
+            data: serde_json::json!({"id": "d1", "name": "Mac", "online": true}),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &dev_up);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        let dev_add = WireEvent {
+            seq: 5,
+            ty: "device.updated".into(),
+            data: serde_json::json!({"id": "d2", "name": "Phone", "online": true}),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &dev_add);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        let dev_rm = WireEvent {
+            seq: 6,
+            ty: "device.removed".into(),
+            data: serde_json::json!({"id": "d1"}),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &dev_rm);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        let inv = WireEvent {
+            seq: 7,
+            ty: "invalidated".into(),
+            data: serde_json::json!({"topic": "settings"}),
+        };
+        record_sse_frame_in(&dirty, &snap, false, &inv);
+        assert!(dirty.swap(false, Ordering::AcqRel));
+
+        let cached = snap.lock().unwrap().clone().expect("cached snapshot");
+        assert_eq!(cached.seq, 6);
+        assert_eq!(cached.data["input"]["seat"], "remote");
+        assert_eq!(cached.data["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(cached.data["devices"][0]["id"], "d2");
     }
 
     #[test]

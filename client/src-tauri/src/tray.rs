@@ -134,6 +134,9 @@ pub struct TrayFold {
     /// `input.lock_reason` (`"manual"` | `"fullscreen"`).
     #[serde(default)]
     lock_reason: Option<String>,
+    /// `input.inject_degraded` (`true` when OS input hook/injector degraded).
+    #[serde(default)]
+    inject_degraded: bool,
     /// Device ID -> friendly name map folded from `snapshot` / `device.updated`.
     #[serde(skip)]
     device_names: std::collections::HashMap<String, String>,
@@ -167,6 +170,7 @@ impl TrayFold {
                     self.cursor_here = v.input.cursor_here;
                     self.locked = v.input.locked;
                     self.lock_reason = v.input.lock_reason;
+                    self.inject_degraded = v.input.inject_degraded.unwrap_or(false);
                     self.device_online.clear();
                     self.device_names.clear();
                     for d in v.devices {
@@ -187,6 +191,7 @@ impl TrayFold {
                     self.cursor_here = v.cursor_here;
                     self.locked = v.locked;
                     self.lock_reason = v.lock_reason;
+                    self.inject_degraded = v.inject_degraded.unwrap_or(false);
                     return true;
                 }
                 false
@@ -263,12 +268,17 @@ impl TrayFold {
             && matches!(self.role.as_deref(), Some("target" | "session_target"))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn inject_degraded(&self) -> bool {
+        self.inject_degraded
+    }
+
     /// Role-aware menu status line (distinguishes controller roaming to peer
     /// vs target desktop currently driven by peer).
     pub fn status_line(&self, link_up: bool) -> String {
         let state = self.state(link_up);
         let peer_name = self.peer_display();
-        match (state, peer_name) {
+        let mut line = match (state, peer_name) {
             (TrayState::Local, _) => "键鼠在本机".to_string(),
             (TrayState::Locked, _) if self.lock_reason.as_deref() == Some("fullscreen") => {
                 "全屏自动锁定在本机".to_string()
@@ -279,27 +289,37 @@ impl TrayFold {
             (TrayState::Remote, None) => "键鼠被远端接管".to_string(),
             (TrayState::Paused, _) => "共享已暂停".to_string(),
             (TrayState::Offline, _) => "daemon 未连接".to_string(),
+        };
+        if self.inject_degraded && state != TrayState::Offline {
+            line.push_str(" · 输入钩子降级");
         }
+        line
     }
 
     /// Role-aware tray hover tooltip.
     pub fn tooltip_line(&self, link_up: bool) -> String {
         let state = self.state(link_up);
-        if state == TrayState::Locked && self.lock_reason.as_deref() == Some("fullscreen") {
-            return "Tetherly · 全屏应用自动锁定在本机".into();
+        let mut line =
+            if state == TrayState::Locked && self.lock_reason.as_deref() == Some("fullscreen") {
+                "Tetherly · 全屏应用自动锁定在本机".into()
+            } else if state == TrayState::Remote && self.is_target_driven() {
+                if let Some(p) = self.peer_display() {
+                    format!("Tetherly · 由 {p} 控制本机")
+                } else {
+                    state.tooltip(self.peer_display())
+                }
+            } else if state == TrayState::Local && self.online_peers() > 0 {
+                format!(
+                    "Tetherly · 键鼠在本机（{} 台设备在线）",
+                    self.online_peers()
+                )
+            } else {
+                state.tooltip(self.peer_display())
+            };
+        if self.inject_degraded && state != TrayState::Offline {
+            line.push_str(" · 输入钩子降级");
         }
-        if state == TrayState::Remote && self.is_target_driven() {
-            if let Some(p) = self.peer_display() {
-                return format!("Tetherly · 由 {p} 控制本机");
-            }
-        }
-        if state == TrayState::Local && self.online_peers() > 0 {
-            return format!(
-                "Tetherly · 键鼠在本机（{} 台设备在线）",
-                self.online_peers()
-            );
-        }
-        state.tooltip(self.peer_display())
+        line
     }
 }
 
@@ -361,6 +381,8 @@ struct InputSlice {
     locked: Option<bool>,
     #[serde(default)]
     lock_reason: Option<String>,
+    #[serde(default)]
+    inject_degraded: Option<bool>,
 }
 
 /// The status-tint colors per tray state, as (r, g, b): green = all good on
@@ -1188,5 +1210,59 @@ mod tests {
         let local = TrayMenuState::for_state(TrayState::Local, false);
         assert!(local.toggle_enabled);
         assert_eq!(local.toggle_label, "暂停共享");
+    }
+
+    #[test]
+    fn inject_degraded_surfaces_hint_while_online_and_resets_on_recovery() {
+        let mut f = TrayFold::default();
+        assert!(!f.inject_degraded());
+
+        f.apply(
+            "snapshot",
+            &json!({
+                "devices": [{"id": "d1", "name": "Mac", "online": true, "trusted": true}],
+                "input": {"seat": "local", "peer": null, "inject_degraded": true}
+            }),
+        );
+        assert!(f.inject_degraded());
+        assert_eq!(
+            f.tooltip_line(true),
+            "Tetherly · 键鼠在本机（1 台设备在线） · 输入钩子降级"
+        );
+        assert_eq!(f.status_line(true), "键鼠在本机 · 输入钩子降级");
+
+        // Offline masks the hint because the daemon link is down.
+        assert_eq!(f.state(false), TrayState::Offline);
+        assert_eq!(f.tooltip_line(false), "Tetherly · daemon 未连接");
+        assert_eq!(f.status_line(false), "daemon 未连接");
+
+        // Explicit recovery via `inject_degraded: false` clears the hint.
+        f.apply(
+            "input.changed",
+            &json!({"seat": "local", "peer": null, "inject_degraded": false}),
+        );
+        assert!(!f.inject_degraded());
+        assert_eq!(
+            f.tooltip_line(true),
+            "Tetherly · 键鼠在本机（1 台设备在线）"
+        );
+        assert_eq!(f.status_line(true), "键鼠在本机");
+
+        // Re-degrade, then recover via `input.changed` omitting `inject_degraded`.
+        f.apply(
+            "input.changed",
+            &json!({"seat": "remote", "peer": "d1", "inject_degraded": true}),
+        );
+        assert!(f.inject_degraded());
+        assert_eq!(f.tooltip_line(true), "Tetherly · 键鼠在 Mac · 输入钩子降级");
+        assert_eq!(f.status_line(true), "键鼠在 Mac · 输入钩子降级");
+
+        f.apply("input.changed", &json!({"seat": "local", "peer": null}));
+        assert!(!f.inject_degraded());
+        assert_eq!(
+            f.tooltip_line(true),
+            "Tetherly · 键鼠在本机（1 台设备在线）"
+        );
+        assert_eq!(f.status_line(true), "键鼠在本机");
     }
 }

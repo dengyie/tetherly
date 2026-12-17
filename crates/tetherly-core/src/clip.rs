@@ -102,6 +102,19 @@ impl std::fmt::Display for SensitiveLeakReason {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` is
+/// expected to be lowercase ASCII).
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Zero-Plaintext safety guard to prevent accidental network broadcast of sensitive secrets.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SensitiveContentGuard;
@@ -116,17 +129,15 @@ impl SensitiveContentGuard {
         }
 
         // 1. Private Keys: PEM / OpenSSH / PGP / PKCS
-        if trimmed.contains("-----BEGIN") {
-            let upper = trimmed.to_ascii_uppercase();
-            if upper.contains("PRIVATE KEY")
-                || upper.contains("RSA PRIVATE KEY")
-                || upper.contains("EC PRIVATE KEY")
-                || upper.contains("DSA PRIVATE KEY")
-                || upper.contains("OPENSSH PRIVATE KEY")
-                || upper.contains("PGP PRIVATE KEY BLOCK")
-            {
-                return Some(SensitiveLeakReason::PrivateKey);
-            }
+        if trimmed.contains("-----BEGIN")
+            && (contains_ascii_ci(trimmed, "private key")
+                || contains_ascii_ci(trimmed, "rsa private key")
+                || contains_ascii_ci(trimmed, "ec private key")
+                || contains_ascii_ci(trimmed, "dsa private key")
+                || contains_ascii_ci(trimmed, "openssh private key")
+                || contains_ascii_ci(trimmed, "pgp private key block"))
+        {
+            return Some(SensitiveLeakReason::PrivateKey);
         }
 
         // 2. Cloud and Platform API Tokens
@@ -253,24 +264,23 @@ impl SensitiveContentGuard {
     }
 
     fn is_password_manager_payload(text: &str) -> bool {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("bitwarden")
-            && (lower.contains("password")
-                || lower.contains("\"encrypted\"")
-                || lower.contains("folderid"))
+        if contains_ascii_ci(text, "bitwarden")
+            && (contains_ascii_ci(text, "password")
+                || contains_ascii_ci(text, "\"encrypted\"")
+                || contains_ascii_ci(text, "folderid"))
         {
             return true;
         }
-        if lower.contains("op://")
-            || (lower.contains("1password")
-                && (lower.contains("password") || lower.contains("vault")))
+        if contains_ascii_ci(text, "op://")
+            || (contains_ascii_ci(text, "1password")
+                && (contains_ascii_ci(text, "password") || contains_ascii_ci(text, "vault")))
         {
             return true;
         }
-        if lower.contains("keepass")
-            && (lower.contains("<key>")
-                || lower.contains("<keepassfile>")
-                || lower.contains("<pwentry>"))
+        if contains_ascii_ci(text, "keepass")
+            && (contains_ascii_ci(text, "<key>")
+                || contains_ascii_ci(text, "<keepassfile>")
+                || contains_ascii_ci(text, "<pwentry>"))
         {
             return true;
         }
@@ -361,6 +371,11 @@ impl ClipHub {
     pub fn reset_state(&mut self) -> usize {
         self.last_hash = None;
         self.clear_history()
+    }
+
+    /// Return the next local sequence number for building a `ClipSet` outside the hub lock.
+    pub fn next_local_seq(&self) -> u64 {
+        self.last_seq.saturating_add(1)
     }
 
     /// Preview the next local clipboard frame without changing the committed
@@ -737,5 +752,26 @@ mod tests {
         hub.restore_state_snapshot(snap);
         let retry = hub.apply_remote(&source, with_nul, 2_000).unwrap();
         assert!(matches!(retry, ClipApply::Apply(_)));
+    }
+
+    #[test]
+    fn contains_ascii_ci_handles_case_empty_short_and_multibyte() {
+        assert!(contains_ascii_ci("anything", ""));
+        assert!(contains_ascii_ci("", ""));
+        assert!(!contains_ascii_ci("abc", "abcd"));
+        assert!(contains_ascii_ci("BiTwArDeN", "bitwarden"));
+        assert!(contains_ascii_ci("中文🔒1PaSsWoRd日志", "1password"));
+        assert!(!contains_ascii_ci("中文🔒普通文本", "password"));
+
+        let mixed_pm = "{\"BiTwArDeN\": true, \"FolderId\": \"abc\"}";
+        assert_eq!(
+            SensitiveContentGuard::inspect(mixed_pm),
+            Some(SensitiveLeakReason::PasswordManagerPayload)
+        );
+        let keepass = "导出 <KeePassFile><Key>secret</Key></KeePassFile>";
+        assert_eq!(
+            SensitiveContentGuard::inspect(keepass),
+            Some(SensitiveLeakReason::PasswordManagerPayload)
+        );
     }
 }

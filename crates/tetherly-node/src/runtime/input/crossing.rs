@@ -1135,6 +1135,16 @@ impl Node {
     }
 
     pub fn drive_input_key(&self, code: u16, down: bool) -> Result<(), CoreError> {
+        // Snapshot peer platform + keymap preset and resolve the remapped VK
+        // BEFORE locking `input_engine`, preserving the lock ordering documented
+        // below (`input_peer` / `live` / `input_policy` before `input_engine`)
+        // and avoiding `InputTunnelPolicy::default()` + `HashMap` allocations
+        // on every keystroke.
+        let peer_platform = self.input_peer_platform();
+        let keymap_name = self.policy_keymap_name();
+        let remapped_code =
+            HotKeymapKind::resolve(keymap_name.as_deref(), peer_platform.as_deref()).remap_vk(code);
+
         let events = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             if server.seat() != CursorSeat::Remote {
@@ -1161,22 +1171,12 @@ impl Node {
                     server.note_seq(commit_base);
                 }
             }
-            let peer_platform = self.input_peer_platform();
-            // Hot path: derive the profile from just the keymap name instead of
-            // deep-cloning the whole policy struct per keystroke.
-            let keymap_name = self.policy_keymap_name();
-            let probe = InputTunnelPolicy {
-                keymap: keymap_name,
-                ..InputTunnelPolicy::default()
-            };
-            let keymap = probe.resolved_keymap_profile(peer_platform.as_deref());
-            let remapped_code = keymap.remap_vk(code);
             let seq = server.next_seq();
             server.note_seq(seq);
-            let mut events: Vec<InputEvent> = chord_ups
-                .into_iter()
-                .map(|(s, c)| InputEvent::key(s, c, false, 0))
-                .collect();
+            let mut events = Vec::with_capacity(chord_ups.len() + 1);
+            for (s, c) in chord_ups {
+                events.push(InputEvent::key(s, c, false, 0));
+            }
             events.push(InputEvent::key(seq, remapped_code, down, 0));
             events
         };
@@ -1526,5 +1526,175 @@ impl Node {
     /// assert the Deskflow-style proportional return landing.
     pub fn input_engine_local_pos(&self) -> (i32, i32) {
         self.shared.input_engine.lock().expect("engine").local_pos()
+    }
+}
+
+/// Zero-allocation hot-path equivalent of
+/// `InputTunnelPolicy::resolved_keymap_profile(...).remap_vk(code)` used on
+/// every keystroke in `Node::drive_input_key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotKeymapKind {
+    Identity,
+    MacToWindows,
+    WindowsToMac,
+}
+
+impl HotKeymapKind {
+    fn resolve(keymap_name: Option<&str>, peer_platform: Option<&str>) -> Self {
+        let Some(raw) = keymap_name else {
+            return Self::Identity;
+        };
+        if raw == "auto" {
+            let Some(peer_os) = peer_platform else {
+                return Self::Identity;
+            };
+            let peer_fam = platform_family_fast(peer_os);
+            let host_fam = platform_family_fast(std::env::consts::OS);
+            if peer_fam >= 3 || peer_fam == host_fam {
+                return Self::Identity;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                return Self::MacToWindows;
+            }
+            #[cfg(windows)]
+            {
+                return Self::WindowsToMac;
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                return Self::Identity;
+            }
+        }
+        let trimmed = raw.trim();
+        if matches_preset_ci(trimmed, "mac_to_windows")
+            || matches_preset_ci(trimmed, "mac_to_win")
+            || matches_preset_ci(trimmed, "m2w")
+            || matches_preset_ci(trimmed, "mac2win")
+        {
+            return Self::MacToWindows;
+        }
+        if matches_preset_ci(trimmed, "windows_to_mac")
+            || matches_preset_ci(trimmed, "win_to_mac")
+            || matches_preset_ci(trimmed, "w2m")
+            || matches_preset_ci(trimmed, "win2mac")
+        {
+            return Self::WindowsToMac;
+        }
+        Self::Identity
+    }
+
+    #[inline]
+    fn remap_vk(self, vk: u16) -> u16 {
+        match self {
+            Self::Identity => vk,
+            Self::MacToWindows | Self::WindowsToMac => match vk {
+                tetherly_core::VK_LWIN => tetherly_core::VK_LCONTROL,
+                tetherly_core::VK_RWIN => tetherly_core::VK_RCONTROL,
+                tetherly_core::VK_CONTROL | tetherly_core::VK_LCONTROL => tetherly_core::VK_LWIN,
+                tetherly_core::VK_RCONTROL => tetherly_core::VK_RWIN,
+                other => other,
+            },
+        }
+    }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn platform_family_fast(os: &str) -> u8 {
+    if contains_ascii_ci(os, "android") {
+        3
+    } else if contains_ascii_ci(os, "ios")
+        || contains_ascii_ci(os, "iphone")
+        || contains_ascii_ci(os, "ipad")
+    {
+        4
+    } else if contains_ascii_ci(os, "mac") || contains_ascii_ci(os, "darwin") {
+        0
+    } else if contains_ascii_ci(os, "win") {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn matches_preset_ci(input: &str, preset_lower_snake: &str) -> bool {
+    let a = input.as_bytes();
+    let b = preset_lower_snake.as_bytes();
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(&x, &y)| {
+            let norm = if x == b'-' {
+                b'_'
+            } else {
+                x.to_ascii_lowercase()
+            };
+            norm == y
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_keymap_matches_policy_resolved_profile_across_presets_and_platforms() {
+        let presets: [Option<&str>; 12] = [
+            None,
+            Some("auto"),
+            Some("identity"),
+            Some("mac_to_windows"),
+            Some("mac-to-win"),
+            Some("M2W"),
+            Some("mac2win"),
+            Some("windows_to_mac"),
+            Some("win-to-mac"),
+            Some("W2M"),
+            Some("win2mac"),
+            Some("unknown"),
+        ];
+        let peers: [Option<&str>; 6] = [
+            None,
+            Some("windows"),
+            Some("macos"),
+            Some("linux"),
+            Some("Android"),
+            Some("iOS"),
+        ];
+        let vks = [
+            tetherly_core::VK_LWIN,
+            tetherly_core::VK_RWIN,
+            tetherly_core::VK_CONTROL,
+            tetherly_core::VK_LCONTROL,
+            tetherly_core::VK_RCONTROL,
+            0x41, // 'A'
+            0xA0, // VK_LSHIFT
+            0xA4, // VK_LMENU
+        ];
+        for preset in presets {
+            let probe = InputTunnelPolicy {
+                keymap: preset.map(str::to_string),
+                ..InputTunnelPolicy::default()
+            };
+            for peer in peers {
+                let expected = probe.resolved_keymap_profile(peer);
+                let actual = HotKeymapKind::resolve(preset, peer);
+                for &vk in &vks {
+                    assert_eq!(
+                        actual.remap_vk(vk),
+                        expected.remap_vk(vk),
+                        "mismatch for preset={preset:?} peer={peer:?} vk=0x{vk:02X}"
+                    );
+                }
+            }
+        }
     }
 }

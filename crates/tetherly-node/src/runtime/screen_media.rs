@@ -2,13 +2,198 @@
 //! Screen audio sync, recording and playback.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tetherly_core::{
     ControlMsg, CoreError, ScreenFrame, ScreenPlaybackEngine, ScreenPlaybackReport,
-    ScreenPlaybackState, ScreenRecordingReader, ScreenSnapshotReport, ScreenWatermarkReport,
-    SCREEN_RECORDING_REPLAY_LIMIT_MAX,
+    ScreenPlaybackState, ScreenRecordingMeta, ScreenRecordingReader, ScreenRecordingWriter,
+    ScreenSnapshotReport, ScreenWatermarkReport, SCREEN_RECORDING_REPLAY_LIMIT_MAX,
 };
+
+const SCREEN_RECORDING_QUEUE_DEPTH: usize = 64;
+
+enum RecordingWriterMsg {
+    Frame { frame: ScreenFrame, now_us: u64 },
+    Finish(std::sync::mpsc::Sender<Result<(), CoreError>>),
+}
+
+struct RecordingWriterStats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+    dropped_frames: AtomicU64,
+    last_seq: AtomicU64,
+    dims: Mutex<(u16, u16)>,
+    writer_failed: AtomicBool,
+}
+
+/// Active screen recording handle backed by a dedicated blocking writer thread
+/// and bounded channel so slow disk I/O never stalls the async receive loop.
+pub(super) struct ScreenRecordingSessionHandle {
+    path: std::path::PathBuf,
+    started_at_us: u64,
+    stats: Arc<RecordingWriterStats>,
+    tx: Option<std::sync::mpsc::SyncSender<RecordingWriterMsg>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScreenRecordingSessionHandle {
+    pub(super) fn new(path: std::path::PathBuf, started_at_us: u64) -> Self {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<RecordingWriterMsg>(SCREEN_RECORDING_QUEUE_DEPTH);
+        let stats = Arc::new(RecordingWriterStats {
+            frames: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
+            last_seq: AtomicU64::new(0),
+            dims: Mutex::new((0, 0)),
+            writer_failed: AtomicBool::new(false),
+        });
+        let thread_path = path.clone();
+        let thread_stats = Arc::clone(&stats);
+        let join = std::thread::Builder::new()
+            .name("tetherly-rec-writer".to_string())
+            .spawn(move || {
+                let mut writer: Option<ScreenRecordingWriter<std::io::BufWriter<std::fs::File>>> =
+                    None;
+                let mut first_err: Option<CoreError> = None;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        RecordingWriterMsg::Frame { frame, now_us } => {
+                            if first_err.is_some() {
+                                continue;
+                            }
+                            if writer.is_none() {
+                                let meta = ScreenRecordingMeta::from_frame(&frame, started_at_us);
+                                match std::fs::File::create(&thread_path) {
+                                    Ok(file) => {
+                                        match ScreenRecordingWriter::new(
+                                            meta,
+                                            std::io::BufWriter::new(file),
+                                        ) {
+                                            Ok(w) => writer = Some(w),
+                                            Err(e) => {
+                                                tracing::warn!(%e, "screen recording header write failed");
+                                                thread_stats
+                                                    .writer_failed
+                                                    .store(true, Ordering::Release);
+                                                first_err = Some(e);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            %e,
+                                            path = %thread_path.display(),
+                                            "screen recording file create failed"
+                                        );
+                                        thread_stats.writer_failed.store(true, Ordering::Release);
+                                        first_err = Some(CoreError::OpenRefused(format!(
+                                            "create recording: {e}"
+                                        )));
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(w) = writer.as_mut() {
+                                if let Err(e) = w.append(&frame, now_us) {
+                                    tracing::warn!(%e, "screen recording frame write failed");
+                                    thread_stats.writer_failed.store(true, Ordering::Release);
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                        RecordingWriterMsg::Finish(ack_tx) => {
+                            let finish_res = match (first_err.take(), writer.take()) {
+                                (Some(e), Some(w)) => {
+                                    let _ = w.finish();
+                                    Err(e)
+                                }
+                                (Some(e), None) => Err(e),
+                                (None, Some(w)) => w.finish().map(|_| ()),
+                                (None, None) => Ok(()),
+                            };
+                            let _ = ack_tx.send(finish_res);
+                            return;
+                        }
+                    }
+                }
+                if let Some(w) = writer.take() {
+                    let _ = w.finish();
+                }
+            })
+            .ok();
+        Self {
+            path,
+            started_at_us,
+            stats,
+            tx: Some(tx),
+            join,
+        }
+    }
+
+    pub(super) fn try_enqueue(&self, frame: ScreenFrame, now_us: u64) {
+        if self.stats.writer_failed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        {
+            let mut dims = self.stats.dims.lock().expect("recording dims");
+            if *dims == (0, 0) {
+                *dims = (frame.rect.w, frame.rect.h);
+            }
+        }
+        let seq = frame.seq;
+        let est_bytes = frame.bytes.len() as u64 + 32;
+        match tx.try_send(RecordingWriterMsg::Frame { frame, now_us }) {
+            Ok(()) => {
+                self.stats.frames.fetch_add(1, Ordering::Relaxed);
+                self.stats.bytes.fetch_add(est_bytes, Ordering::Relaxed);
+                self.stats.last_seq.store(seq, Ordering::Relaxed);
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                let dropped = self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped % 60 == 0 {
+                    tracing::warn!(
+                        dropped_frames = dropped,
+                        "screen recording writer queue full; dropping frame"
+                    );
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    pub(super) fn finish(mut self) -> (std::path::PathBuf, u64, Result<(), CoreError>) {
+        let frames = self.stats.frames.load(Ordering::Relaxed);
+        let path = self.path.clone();
+        let res = if let Some(tx) = self.tx.take() {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if tx.send(RecordingWriterMsg::Finish(ack_tx)).is_ok() {
+                ack_rx.recv().unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        (path, frames, res)
+    }
+}
+
+impl Drop for ScreenRecordingSessionHandle {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
 
 impl Node {
     /// Report the screen session recorder state and statistics (v2.15 / ADR-101).
@@ -21,23 +206,19 @@ impl Node {
         match guard.as_ref() {
             Some(s) => {
                 let now_us = self.shared.clock.unix_us();
-                let (width, height) = s
-                    .writer
-                    .as_ref()
-                    .map(|w| (w.meta().width, w.meta().height))
-                    .unwrap_or((0, 0));
+                let (width, height) = *s.stats.dims.lock().expect("recording dims");
                 ScreenRecordingReport {
                     ok: true,
                     active: true,
                     path: s.path.display().to_string(),
-                    frames_recorded: s.frames,
-                    bytes_recorded: s.bytes,
+                    frames_recorded: s.stats.frames.load(Ordering::Relaxed),
+                    bytes_recorded: s.stats.bytes.load(Ordering::Relaxed),
                     started_at_us: s.started_at_us,
                     duration_us: now_us.saturating_sub(s.started_at_us),
-                    last_frame_seq: s.last_seq,
+                    last_frame_seq: s.stats.last_seq.load(Ordering::Relaxed),
                     peer_recording: peer,
-                    width,
-                    height,
+                    width: u32::from(width),
+                    height: u32::from(height),
                 }
             }
             None => ScreenRecordingReport {
@@ -96,19 +277,27 @@ impl Node {
                     .join(format!("rec-{ts}.trec"))
             }
         };
-        if let Some(parent) = resolved.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|e| CoreError::OpenRefused(format!("create recordings dir: {e}")))?;
         }
-        let session = ScreenRecordingSession {
-            path: resolved,
-            started_at_us: self.shared.clock.unix_us(),
-            writer: None,
-            frames: 0,
-            bytes: 0,
-            last_seq: 0,
+        let session = ScreenRecordingSessionHandle::new(resolved, self.shared.clock.unix_us());
+        let conflict_session = {
+            let mut guard = self.shared.screen_recording.lock().expect("recording");
+            if guard.is_some() {
+                Some(session)
+            } else {
+                *guard = Some(session);
+                None
+            }
         };
-        *self.shared.screen_recording.lock().expect("recording") = Some(session);
+        if let Some(session) = conflict_session {
+            let _ = tokio::task::spawn_blocking(move || session.finish()).await;
+            return Err(CoreError::InvalidConfig(
+                "screen recording already active; stop it first".into(),
+            ));
+        }
 
         let ctl_opt = self.shared.screen_ctl.lock().await.clone();
         if let Some(ctl) = ctl_opt {
@@ -127,16 +316,21 @@ impl Node {
             guard.take()
         };
         if let Some(sess) = session {
-            if let Some(w) = sess.writer {
-                if let Err(e) = w.finish() {
-                    tracing::warn!(%e, "screen recording flush failed");
+            match tokio::task::spawn_blocking(move || sess.finish()).await {
+                Ok((path, frames, res)) => {
+                    if let Err(e) = res {
+                        tracing::warn!(%e, "screen recording flush failed");
+                    }
+                    tracing::info!(
+                        path = %path.display(),
+                        frames,
+                        "screen recording stopped"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "screen recording finish worker panicked");
                 }
             }
-            tracing::info!(
-                path = %sess.path.display(),
-                frames = sess.frames,
-                "screen recording stopped"
-            );
         }
 
         let ctl_opt = self.shared.screen_ctl.lock().await.clone();
@@ -155,6 +349,24 @@ impl Node {
         path: String,
         limit: usize,
     ) -> Result<ScreenRecordingReplayReport, CoreError> {
+        let resolved = self.validate_recording_replay_path(&path)?;
+        read_recording_replay_blocking(&resolved, limit)
+    }
+
+    /// Async wrapper offloading TREC replay container decoding via `spawn_blocking`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn screen_recording_replay_async(
+        &self,
+        path: String,
+        limit: usize,
+    ) -> Result<ScreenRecordingReplayReport, CoreError> {
+        let resolved = self.validate_recording_replay_path(&path)?;
+        tokio::task::spawn_blocking(move || read_recording_replay_blocking(&resolved, limit))
+            .await
+            .map_err(|e| CoreError::OpenRefused(format!("recording replay task panicked: {e}")))?
+    }
+
+    fn validate_recording_replay_path(&self, path: &str) -> Result<std::path::PathBuf, CoreError> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -162,37 +374,7 @@ impl Node {
             ));
         }
         let p = std::path::PathBuf::from(trimmed);
-        let resolved = self.resolve_recording_path(trimmed, &p)?;
-        let file = std::fs::File::open(&resolved)
-            .map_err(|e| CoreError::OpenRefused(format!("open recording: {e}")))?;
-        let mut reader = ScreenRecordingReader::new(std::io::BufReader::new(file))?;
-        let eff_limit = limit.clamp(1, SCREEN_RECORDING_REPLAY_LIMIT_MAX);
-        let mut records = Vec::new();
-        let mut truncated = false;
-        while let Some(r) = reader.next_record()? {
-            if records.len() < eff_limit {
-                records.push(ScreenRecordingReplayRecord {
-                    seq: r.seq,
-                    pts_us: r.pts_us,
-                    len: r.payload.len(),
-                });
-            } else {
-                truncated = true;
-            }
-        }
-        let meta = reader.meta().clone();
-        Ok(ScreenRecordingReplayReport {
-            ok: true,
-            path: resolved.display().to_string(),
-            width: meta.width,
-            height: meta.height,
-            format_tag: meta.format_tag,
-            codec_tag: meta.codec_tag,
-            started_at_us: meta.started_at_us,
-            records_returned: records.len(),
-            records,
-            truncated,
-        })
+        self.resolve_recording_path(trimmed, &p)
     }
 
     /// Report current screen playback state and metrics (v2.16 / ADR-102).
@@ -243,17 +425,21 @@ impl Node {
             self.shared.cfg.data_dir.join(raw)
         };
 
-        if !resolved.exists() {
-            return Err(CoreError::OpenRefused(format!(
-                "recording file not found: {}",
-                resolved.display()
-            )));
-        }
-
         let sp = speed.unwrap_or(1.0).max(0.0);
         let lp = loop_enabled.unwrap_or(false);
 
-        let mut engine = ScreenPlaybackEngine::from_file(&resolved, sp, lp)?;
+        let resolved_bg = resolved.clone();
+        let mut engine = tokio::task::spawn_blocking(move || {
+            if !resolved_bg.exists() {
+                return Err(CoreError::OpenRefused(format!(
+                    "recording file not found: {}",
+                    resolved_bg.display()
+                )));
+            }
+            ScreenPlaybackEngine::from_file(&resolved_bg, sp, lp)
+        })
+        .await
+        .map_err(|e| CoreError::OpenRefused(format!("playback open worker panicked: {e}")))??;
         let mut rep = engine.report();
         rep.path = resolved.display().to_string();
 
@@ -1160,6 +1346,43 @@ fn encode_frame_png_rgba(frame: &ScreenFrame, force_opaque: bool) -> Result<Vec<
     Ok(out)
 }
 
+fn read_recording_replay_blocking(
+    resolved: &std::path::Path,
+    limit: usize,
+) -> Result<ScreenRecordingReplayReport, CoreError> {
+    let file = std::fs::File::open(resolved)
+        .map_err(|e| CoreError::OpenRefused(format!("open recording: {e}")))?;
+    let mut reader = ScreenRecordingReader::new(std::io::BufReader::new(file))?;
+    let eff_limit = limit.clamp(1, SCREEN_RECORDING_REPLAY_LIMIT_MAX);
+    let mut records = Vec::new();
+    let mut truncated = false;
+    while let Some(r) = reader.next_record()? {
+        if records.len() < eff_limit {
+            records.push(ScreenRecordingReplayRecord {
+                seq: r.seq,
+                pts_us: r.pts_us,
+                len: r.payload.len(),
+            });
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    let meta = reader.meta().clone();
+    Ok(ScreenRecordingReplayReport {
+        ok: true,
+        path: resolved.display().to_string(),
+        width: meta.width,
+        height: meta.height,
+        format_tag: meta.format_tag,
+        codec_tag: meta.codec_tag,
+        started_at_us: meta.started_at_us,
+        records_returned: records.len(),
+        records,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,6 +1509,46 @@ mod tests {
             ));
             let _ = std::fs::remove_file(&outside);
         }
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recording_replay_truncates_at_limit_and_offloads_async() {
+        let (node, dir) = test_node("rec_replay_break", None);
+        let rec_dir = dir.join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let rec_path = rec_dir.join("sample.trec");
+        let rect = tetherly_core::ScreenRect::new(0, 0, 4, 4).unwrap();
+        let frame0 = ScreenFrame::raw(
+            1,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![7u8; 4 * 4 * 4],
+        )
+        .unwrap();
+        let meta = ScreenRecordingMeta::from_frame(&frame0, 1000);
+        let file = std::fs::File::create(&rec_path).unwrap();
+        let mut w = ScreenRecordingWriter::new(meta, std::io::BufWriter::new(file)).unwrap();
+        for seq in 1..=5u64 {
+            let f = ScreenFrame::raw(
+                seq,
+                rect,
+                tetherly_core::PixelFormat::Bgra8,
+                vec![seq as u8; 4 * 4 * 4],
+            )
+            .unwrap();
+            w.append(&f, 1000 + seq * 100).unwrap();
+        }
+        w.finish().unwrap();
+
+        let rep = node
+            .screen_recording_replay_async("recordings/sample.trec".to_string(), 2)
+            .await
+            .unwrap();
+        assert_eq!(rep.records_returned, 2);
+        assert!(rep.truncated);
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1602,4 +1602,74 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
     expect(transport.calls.slice(callsBeforeBlur).some((c) => JSON.stringify(c.body).includes("release_all"))).toBe(false);
     unmount();
   });
+
+  it("treats reversed-modifier peer_jumps (Alt+Ctrl+1) as conflictedHotkey and clears suppressDisplayDigitKeyup on blur", async () => {
+    vi.useFakeTimers();
+    try {
+      stubCanvas2D();
+      const displays3: ScreenDisplays = {
+        active_display_id: 0,
+        switches_count: 0,
+        last_switch_us: 0,
+        displays: [
+          { display_id: 0, title: "Primary", width: 1920, height: 1080, scale_factor_pct: 100, is_primary: true, is_virtual: false },
+          { display_id: 1, title: "Side", width: 2560, height: 1440, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+          { display_id: 2, title: "Port", width: 1200, height: 1920, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+        ],
+      };
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") return makeSession();
+        if (method === "GET" && path === "/api/v1/screen/displays") return displays3;
+        if (method === "GET" && path === "/api/v1/input/hotkeys") {
+          return {
+            toggle_lock: "Ctrl+Shift+L",
+            emergency_reclaim: "Ctrl+Shift+E",
+            switch_next_peer: "Ctrl+Alt+N",
+            sync_clipboard: "Ctrl+Shift+C",
+            peer_jumps: [{ chord: "Alt+Ctrl+1", peer_id: "peer-1" }],
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      const { container, unmount } = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(t), transport: t },
+      });
+      await vi.advanceTimersByTimeAsync(30);
+
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(canvas).toBeTruthy();
+
+      // Ctrl+Alt+1 conflicts with normalized Alt+Ctrl+1 peer_jump -> does NOT switch display!
+      await fireEvent.keyDown(canvas, { key: "1", code: "Digit1", ctrlKey: true, altKey: true });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.calls.filter((c) => c.path === "/api/v1/screen/switch")).toHaveLength(0);
+
+      // Ctrl+Alt+2 has no conflict -> switches display and arms suppressDisplayDigitKeyup = "Digit2"
+      await fireEvent.keyDown(canvas, { key: "2", code: "Digit2", ctrlKey: true, altKey: true });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.calls.filter((c) => c.path === "/api/v1/screen/switch")).toHaveLength(1);
+
+      // Blur before keyup clears suppressDisplayDigitKeyup so subsequent Digit2 keyup is forwarded normally
+      await fireEvent.blur(window);
+      await vi.advanceTimersByTimeAsync(20);
+      const callsBefore = t.calls.filter((c) => c.path === "/api/v1/remote/session/input").length;
+      await fireEvent.keyUp(canvas, { key: "2", code: "Digit2" });
+      await vi.advanceTimersByTimeAsync(20);
+      const inputCallsAfter = t.calls
+        .slice(callsBefore)
+        .filter((c) => c.path === "/api/v1/remote/session/input");
+      expect(
+        inputCallsAfter.some((c) =>
+          ((c.body as { events?: Array<{ kind?: string; down?: boolean }> })?.events ?? []).some(
+            (ev) => ev.kind === "key" && ev.down === false,
+          ),
+        ),
+      ).toBe(true);
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

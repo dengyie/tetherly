@@ -283,6 +283,7 @@ mod events {
                         lock_mode: None,
                         lock_reason: None,
                         lock_expires_at_ms: None,
+                        inject_degraded: false,
                     },
                 },
                 "input.changed",

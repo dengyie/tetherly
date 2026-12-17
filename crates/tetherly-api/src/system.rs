@@ -90,6 +90,10 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub lock_expires_at_ms: Option<u64>,
+    /// True while host input injection health is degraded.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub inject_degraded: bool,
 }
 
 /// Full client-visible state; the first frame of every event stream.

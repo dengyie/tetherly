@@ -3,11 +3,44 @@ use super::*;
 
 pub struct SystemClip;
 
+/// Cap a single `CF_UNICODETEXT` clipboard read at 262,144 UTF-16 code units
+/// (512 KiB), safely above `DEFAULT_MAX_CLIP_AUTO_SYNC_BYTES` (64 KiB) and
+/// `INNER_PAYLOAD_MAX` so oversized policy checks still trigger without
+/// multi-MiB allocations under `OpenClipboard` / `GlobalLock`.
+pub(super) const MAX_CLIP_READ_UTF16_WORDS: usize = 262_144;
+
+/// Return the sub-slice up to the first NUL terminator within at most `max_words`
+/// UTF-16 units (stopping before any `GlobalSize` padding bytes after the NUL).
+pub fn utf16_clipboard_bounded_slice(words: &[u16], max_words: usize) -> &[u16] {
+    let bounded = &words[..words.len().min(max_words)];
+    let end = bounded
+        .iter()
+        .position(|&w| w == 0)
+        .unwrap_or(bounded.len());
+    &bounded[..end]
+}
+
 /// Decode a bounded UTF-16 clipboard buffer up to the first NUL terminator
 /// (stopping before any `GlobalSize` padding bytes after the NUL).
 pub fn decode_utf16_clipboard_bounded(words: &[u16]) -> String {
-    let end = words.iter().position(|&w| w == 0).unwrap_or(words.len());
-    String::from_utf16_lossy(&words[..end])
+    String::from_utf16_lossy(utf16_clipboard_bounded_slice(
+        words,
+        MAX_CLIP_READ_UTF16_WORDS,
+    ))
+}
+
+/// Event-driven clipboard change notification handle on Windows (`Some` when
+/// `AddClipboardFormatListener` succeeded on `TetherlyClipboardWindow`), or
+/// `None` elsewhere / when listener registration failed.
+pub fn clipboard_update_notify() -> Option<Arc<tokio::sync::Notify>> {
+    #[cfg(windows)]
+    {
+        win_clip::clipboard_update_notify()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 impl Clip for SystemClip {
@@ -49,33 +82,42 @@ impl Clip for SystemClip {
 
 #[cfg(windows)]
 mod win_clip {
-    use super::{decode_utf16_clipboard_bounded, CoreError};
-    use std::sync::{mpsc, OnceLock};
+    use super::{utf16_clipboard_bounded_slice, CoreError, MAX_CLIP_READ_UTF16_WORDS};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, OnceLock};
     use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassW,
-        TranslateMessage, MSG, PM_REMOVE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW,
+        RegisterClassW, TranslateMessage, MSG, WNDCLASSW,
     };
 
     const HWND_MESSAGE: HWND = -3isize as HWND;
     const CF_UNICODETEXT: u32 = 13;
+    const WM_APP_CLIP_CMD: u32 = 0x8001; // WM_APP + 1
+    const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
     }
 
+    static CLIP_UPDATE_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+    static CLIP_LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    fn clip_update_notify_cell() -> &'static Arc<tokio::sync::Notify> {
+        CLIP_UPDATE_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+    }
+
     enum ClipCmd {
         GetText(mpsc::Sender<Result<Option<String>, CoreError>>),
         SetText(String, mpsc::Sender<Result<(), CoreError>>),
-        ChangeToken(mpsc::Sender<Option<u64>>),
     }
 
     struct ClipboardOpenGuard;
@@ -95,6 +137,12 @@ mod win_clip {
         lparam: LPARAM,
     ) -> LRESULT {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            if msg == WM_CLIPBOARDUPDATE {
+                if let Some(notify) = CLIP_UPDATE_NOTIFY.get() {
+                    notify.notify_one();
+                }
+                return 0;
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }))
         .unwrap_or(0)
@@ -118,8 +166,8 @@ mod win_clip {
     }
 
     fn get_text_with_hwnd(hwnd: HWND) -> Result<Option<String>, CoreError> {
-        let _guard = open_clipboard_with_retry(hwnd)?;
-        unsafe {
+        let guard = open_clipboard_with_retry(hwnd)?;
+        let copied = unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
                 return Ok(None);
             }
@@ -128,7 +176,7 @@ mod win_clip {
                 return Ok(None);
             }
             let byte_len = GlobalSize(h);
-            let word_cap = byte_len / std::mem::size_of::<u16>();
+            let word_cap = (byte_len / std::mem::size_of::<u16>()).min(MAX_CLIP_READ_UTF16_WORDS);
             if word_cap == 0 {
                 return Ok(Some(String::new()));
             }
@@ -140,10 +188,13 @@ mod win_clip {
                 )));
             }
             let words = std::slice::from_raw_parts(ptr, word_cap);
-            let text = decode_utf16_clipboard_bounded(words);
+            let copied = utf16_clipboard_bounded_slice(words, MAX_CLIP_READ_UTF16_WORDS).to_vec();
             let _ = GlobalUnlock(h);
-            Ok(Some(text))
-        }
+            copied
+        };
+        // Release the global clipboard lock (CloseClipboard) before allocating/converting UTF-16 -> UTF-8.
+        drop(guard);
+        Ok(Some(String::from_utf16_lossy(&copied)))
     }
 
     fn set_text_with_hwnd(hwnd: HWND, text: &str) -> Result<(), CoreError> {
@@ -181,11 +232,12 @@ mod win_clip {
         Ok(())
     }
 
-    fn worker_tx() -> Result<&'static mpsc::Sender<ClipCmd>, CoreError> {
-        static WORKER: OnceLock<Result<mpsc::Sender<ClipCmd>, String>> = OnceLock::new();
+    fn worker() -> Result<(&'static mpsc::Sender<ClipCmd>, HWND), CoreError> {
+        static WORKER: OnceLock<Result<(mpsc::Sender<ClipCmd>, isize), String>> = OnceLock::new();
         let res = WORKER.get_or_init(|| {
+            let _ = clip_update_notify_cell();
             let (tx, rx) = mpsc::channel::<ClipCmd>();
-            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
             let spawn_res = std::thread::Builder::new()
                 .name("tetherly-clipboard".into())
                 .spawn(move || unsafe {
@@ -226,68 +278,94 @@ mod win_clip {
                         )));
                         return;
                     }
-                    let _ = ready_tx.send(Ok(()));
+                    let listener_ok = AddClipboardFormatListener(hwnd) != 0;
+                    CLIP_LISTENER_ACTIVE.store(listener_ok, Ordering::Release);
+                    if !listener_ok {
+                        tracing::debug!(
+                            error = %std::io::Error::last_os_error(),
+                            "AddClipboardFormatListener failed; using polling fallback"
+                        );
+                    }
+                    let _ = ready_tx.send(Ok(hwnd as isize));
 
                     let mut msg: MSG = std::mem::zeroed();
-                    while let Ok(cmd) = rx.recv() {
-                        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        if msg.hwnd == hwnd && msg.message == WM_APP_CLIP_CMD {
+                            while let Ok(cmd) = rx.try_recv() {
+                                match cmd {
+                                    ClipCmd::GetText(reply) => {
+                                        let _ = reply.send(get_text_with_hwnd(hwnd));
+                                    }
+                                    ClipCmd::SetText(text, reply) => {
+                                        let _ = reply.send(set_text_with_hwnd(hwnd, &text));
+                                    }
+                                }
+                            }
+                        } else {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
-                        match cmd {
-                            ClipCmd::GetText(reply) => {
-                                let _ = reply.send(get_text_with_hwnd(hwnd));
-                            }
-                            ClipCmd::SetText(text, reply) => {
-                                let _ = reply.send(set_text_with_hwnd(hwnd, &text));
-                            }
-                            ClipCmd::ChangeToken(reply) => {
-                                let seq = match GetClipboardSequenceNumber() {
-                                    0 => None,
-                                    n => Some(u64::from(n)),
-                                };
-                                let _ = reply.send(seq);
-                            }
-                        }
                     }
+                    CLIP_LISTENER_ACTIVE.store(false, Ordering::Release);
                 });
             if let Err(e) = spawn_res {
                 return Err(format!("spawn clipboard worker: {e}"));
             }
             match ready_rx.recv() {
-                Ok(Ok(())) => Ok(tx),
+                Ok(Ok(hwnd_raw)) => Ok((tx, hwnd_raw)),
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(format!("clipboard worker init failed: {e}")),
             }
         });
-        res.as_ref().map_err(|e| CoreError::Clipboard(e.clone()))
+        match res {
+            Ok((tx, hwnd_raw)) => Ok((tx, *hwnd_raw as HWND)),
+            Err(e) => Err(CoreError::Clipboard(e.clone())),
+        }
+    }
+
+    fn post_cmd(cmd: ClipCmd) -> Result<(), CoreError> {
+        let (tx, hwnd) = worker()?;
+        tx.send(cmd)
+            .map_err(|_| CoreError::Clipboard("clipboard worker disconnected".into()))?;
+        if unsafe { PostMessageW(hwnd, WM_APP_CLIP_CMD, 0, 0) } == 0 {
+            return Err(CoreError::Clipboard(format!(
+                "PostMessageW: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn get_text() -> Result<Option<String>, CoreError> {
-        let tx = worker_tx()?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(ClipCmd::GetText(reply_tx))
-            .map_err(|_| CoreError::Clipboard("clipboard worker disconnected".into()))?;
+        post_cmd(ClipCmd::GetText(reply_tx))?;
         reply_rx
             .recv()
             .map_err(|_| CoreError::Clipboard("clipboard worker dropped reply".into()))?
     }
 
     pub(super) fn set_text(text: &str) -> Result<(), CoreError> {
-        let tx = worker_tx()?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(ClipCmd::SetText(text.to_string(), reply_tx))
-            .map_err(|_| CoreError::Clipboard("clipboard worker disconnected".into()))?;
+        post_cmd(ClipCmd::SetText(text.to_string(), reply_tx))?;
         reply_rx
             .recv()
             .map_err(|_| CoreError::Clipboard("clipboard worker dropped reply".into()))?
     }
 
     pub(super) fn change_token() -> Option<u64> {
-        let tx = worker_tx().ok()?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(ClipCmd::ChangeToken(reply_tx)).ok()?;
-        reply_rx.recv().ok().flatten()
+        match unsafe { GetClipboardSequenceNumber() } {
+            0 => None,
+            n => Some(u64::from(n)),
+        }
+    }
+
+    pub(super) fn clipboard_update_notify() -> Option<Arc<tokio::sync::Notify>> {
+        let _ = worker().ok()?;
+        if CLIP_LISTENER_ACTIVE.load(Ordering::Acquire) {
+            Some(Arc::clone(clip_update_notify_cell()))
+        } else {
+            None
+        }
     }
 }
 
@@ -380,7 +458,10 @@ impl Insertor for MemoryInsertor {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf16_clipboard_bounded;
+    use super::{
+        clipboard_update_notify, decode_utf16_clipboard_bounded, utf16_clipboard_bounded_slice,
+        MAX_CLIP_READ_UTF16_WORDS,
+    };
 
     #[test]
     fn decode_utf16_clipboard_bounded_stops_at_first_nul_and_respects_slice_bound() {
@@ -395,5 +476,33 @@ mod tests {
 
         assert_eq!(decode_utf16_clipboard_bounded(&[]), "");
         assert_eq!(decode_utf16_clipboard_bounded(&[0, b'x' as u16]), "");
+    }
+
+    #[test]
+    fn decode_utf16_clipboard_bounded_caps_at_max_read_words() {
+        let mut oversized = vec![b'a' as u16; MAX_CLIP_READ_UTF16_WORDS + 512];
+        // A NUL past the read cap must not force scanning past MAX_CLIP_READ_UTF16_WORDS.
+        oversized[MAX_CLIP_READ_UTF16_WORDS + 100] = 0;
+        let bounded = utf16_clipboard_bounded_slice(&oversized, MAX_CLIP_READ_UTF16_WORDS);
+        assert_eq!(bounded.len(), MAX_CLIP_READ_UTF16_WORDS);
+        assert_eq!(
+            decode_utf16_clipboard_bounded(&oversized).len(),
+            MAX_CLIP_READ_UTF16_WORDS
+        );
+
+        // A NUL inside the cap stops strictly before the cap.
+        oversized[1024] = 0;
+        assert_eq!(
+            utf16_clipboard_bounded_slice(&oversized, MAX_CLIP_READ_UTF16_WORDS).len(),
+            1024
+        );
+    }
+
+    #[test]
+    fn clipboard_update_notify_matches_platform_availability() {
+        #[cfg(not(windows))]
+        assert!(clipboard_update_notify().is_none());
+        #[cfg(windows)]
+        let _ = clipboard_update_notify();
     }
 }

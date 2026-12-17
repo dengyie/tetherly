@@ -61,24 +61,41 @@ function Test-SupportsProgramDataUpdates {
     return ($pat -ge 16)
 }
 
-function Set-ProtectedSystemAdminAcl {
+function New-ProtectedSystemAdminAcl {
     param(
-        [string]$DirPath,
         [System.Security.Principal.SecurityIdentifier]$SysSid,
-        [System.Security.Principal.SecurityIdentifier]$AdminSid,
-        [System.Security.Principal.IdentityReference]$CurrentOwner
+        [System.Security.Principal.SecurityIdentifier]$AdminSid
     )
     $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
     $newAcl.SetAccessRuleProtection($true, $false)
-    if ($CurrentOwner -ne $SysSid -and $CurrentOwner -ne $AdminSid) {
-        $newAcl.SetOwner($AdminSid)
-    }
     $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $prop = [System.Security.AccessControl.PropagationFlags]::None
     $allow = [System.Security.AccessControl.AccessControlType]::Allow
     $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SysSid, 'FullControl', $inherit, $prop, $allow)))
     $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($AdminSid, 'FullControl', $inherit, $prop, $allow)))
-    Set-Acl -LiteralPath $DirPath -AclObject $newAcl
+    return $newAcl
+}
+
+function Set-ProtectedSystemAdminAcl {
+    param(
+        [string]$DirPath,
+        [System.Security.Principal.SecurityIdentifier]$SysSid,
+        [System.Security.Principal.SecurityIdentifier]$AdminSid
+    )
+    Assert-NoReparseChain -Path $DirPath
+    $item = Get-Item -LiteralPath $DirPath -Force
+    if (-not $item.PSIsContainer) {
+        throw "Refusing non-directory at system path: $DirPath"
+    }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system directory: $DirPath"
+    }
+    $curAcl = Get-Acl -LiteralPath $DirPath
+    $curOwner = $curAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($curOwner -ne $SysSid -and $curOwner -ne $AdminSid) {
+        throw "Refusing untrusted owner ($curOwner) at system directory: $DirPath"
+    }
+    [IO.Directory]::SetAccessControl($DirPath, (New-ProtectedSystemAdminAcl -SysSid $SysSid -AdminSid $AdminSid))
 }
 
 function Assert-NoReparseChain {
@@ -232,54 +249,60 @@ function Resolve-SystemUpdatesDir {
 function Ensure-SystemOwnedUpdatesDir {
     param([string]$UpdatesDir)
     $parentDir = Split-Path -Parent $UpdatesDir
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     Assert-NoReparseChain -Path $parentDir
-    $parentCreated = $false
     if (-not (Test-Path -LiteralPath $parentDir)) {
-        New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
-        $parentCreated = $true
+        [IO.Directory]::CreateDirectory($parentDir, (New-ProtectedSystemAdminAcl -SysSid $sysSid -AdminSid $adminSid)) | Out-Null
     }
     $parentItem = Get-Item -LiteralPath $parentDir -Force
+    if (-not $parentItem.PSIsContainer) {
+        throw "Refusing non-directory at system parent path: $parentDir"
+    }
     if ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing reparse point at system parent directory: $parentDir"
     }
-    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $parentAcl = Get-Acl -LiteralPath $parentDir
     $parentOwner = $parentAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $parentNeedsHardening = $parentCreated -or ($parentOwner -ne $sysSid -and $parentOwner -ne $adminSid)
-    if (-not $parentNeedsHardening) {
-        foreach ($rule in $parentAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-                $rule.IdentityReference -ne $sysSid -and
-                $rule.IdentityReference -ne $adminSid) {
-                if (($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or
-                    ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
-                    $parentNeedsHardening = $true
-                    break
-                }
+    if ($parentOwner -ne $sysSid -and $parentOwner -ne $adminSid) {
+        throw "Refusing untrusted owner ($parentOwner) at system parent directory: $parentDir"
+    }
+    $writeOrGenericRights = ([int][System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership') -bor 0x50000000
+    $parentNeedsHardening = $false
+    foreach ($rule in $parentAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            $rule.IdentityReference -ne $sysSid -and
+            $rule.IdentityReference -ne $adminSid) {
+            if ((([int]$rule.FileSystemRights -band $writeOrGenericRights) -ne 0) -or
+                ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
+                $parentNeedsHardening = $true
+                break
             }
         }
     }
     if ($parentNeedsHardening) {
-        Set-ProtectedSystemAdminAcl -DirPath $parentDir -SysSid $sysSid -AdminSid $adminSid -CurrentOwner $parentOwner
+        Set-ProtectedSystemAdminAcl -DirPath $parentDir -SysSid $sysSid -AdminSid $adminSid
     }
-    $created = $false
+    Assert-NoReparseChain -Path $UpdatesDir
     if (-not (Test-Path -LiteralPath $UpdatesDir)) {
-        New-Item -ItemType Directory -Force -Path $UpdatesDir | Out-Null
-        $created = $true
+        [IO.Directory]::CreateDirectory($UpdatesDir, (New-ProtectedSystemAdminAcl -SysSid $sysSid -AdminSid $adminSid)) | Out-Null
     }
     $item = Get-Item -LiteralPath $UpdatesDir -Force
+    if (-not $item.PSIsContainer) {
+        throw "Refusing non-directory at system updates path: $UpdatesDir"
+    }
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing reparse point at system updates directory: $UpdatesDir"
     }
     $acl = Get-Acl -LiteralPath $UpdatesDir
-    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $needsHardening = $created -or ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) -or (-not $acl.AreAccessRulesProtected)
+    if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
+        throw "Refusing untrusted owner ($ownerSid) at system updates directory: $UpdatesDir"
+    }
+    $needsHardening = (-not $acl.AreAccessRulesProtected)
     if (-not $needsHardening) {
         foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq [System.Security.AccessControlType]::Allow -and
+            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
                 $rule.IdentityReference -ne $sysSid -and
                 $rule.IdentityReference -ne $adminSid) {
                 $needsHardening = $true
@@ -288,7 +311,7 @@ function Ensure-SystemOwnedUpdatesDir {
         }
     }
     if ($needsHardening) {
-        Set-ProtectedSystemAdminAcl -DirPath $UpdatesDir -SysSid $sysSid -AdminSid $adminSid -CurrentOwner $ownerSid
+        Set-ProtectedSystemAdminAcl -DirPath $UpdatesDir -SysSid $sysSid -AdminSid $adminSid
     }
 }
 
@@ -626,34 +649,58 @@ if (-not $ready) {
     }
     $rollbackNote = 'no previous binary to roll back'
     if ($oldExe -and $oldSha256) {
-        Write-Warning 'New daemon did not pass health gate within timeout; rolling back to previous binary...'
-        Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
-        $backup = Get-ChildItem -LiteralPath (Split-Path -Parent $oldExe) -Filter 'tetherly.exe.old.*' -ErrorAction SilentlyContinue |
-            Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant() -eq $oldSha256 } |
-            Select-Object -First 1
-        if ($backup) {
-            Move-Item -LiteralPath $backup.FullName -Destination $oldExe -Force
-            Start-ScheduledTask -TaskName 'TetherlySystemLauncher' -ErrorAction SilentlyContinue
-            $rollbackHealthy = $false
-            for ($r = 0; $r -lt 20; $r++) {
-                Start-Sleep -Milliseconds 500
-                try {
-                    $rh = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/health" -TimeoutSec 2 -ErrorAction Stop
-                    if ($rh.ok) {
-                        $rollbackHealthy = $true
-                        break
-                    }
-                } catch {
-                    # Retry while rolled-back daemon boots
-                }
+        $alreadyRestored = (Test-Path -LiteralPath $oldExe -PathType Leaf) -and
+            ((Get-FileHash -Algorithm SHA256 -LiteralPath $oldExe).Hash.ToLowerInvariant() -eq $oldSha256)
+        $backup = $null
+        if (-not $alreadyRestored) {
+            $backup = Get-ChildItem -LiteralPath (Split-Path -Parent $oldExe) -Filter 'tetherly.exe.old.*' -ErrorAction SilentlyContinue |
+                Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant() -eq $oldSha256 } |
+                Select-Object -First 1
+        }
+        if ($alreadyRestored -or $backup) {
+            Write-Warning 'New daemon did not pass health gate within timeout; rolling back to previous binary...'
+            Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            for ($w = 0; $w -lt 25 -and @(Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue).Count -gt 0; $w++) {
+                Start-Sleep -Milliseconds 200
             }
-            if ($rollbackHealthy) {
-                $rollbackNote = 'previous daemon restored and passed /api/v1/health'
-                Write-Warning "Rollback verified: $rollbackNote"
+            if (@(Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue).Count -gt 0) {
+                $rollbackNote = 'tetherly process did not exit before rollback swap'
+                Write-Warning "Rollback failed: $rollbackNote"
             } else {
-                $rollbackNote = 'previous daemon restored, but /api/v1/health did not recover within 10s'
-                Write-Warning "Rollback warning: $rollbackNote"
+                if (-not $alreadyRestored) {
+                    Move-Item -LiteralPath $backup.FullName -Destination $oldExe -Force
+                }
+                $launcherTask = Get-ScheduledTask -TaskName 'TetherlySystemLauncher' -ErrorAction SilentlyContinue
+                if (-not $launcherTask) {
+                    $launcherTask = Get-ScheduledTask -TaskName 'TetherlyDaemon' -ErrorAction SilentlyContinue
+                }
+                if ($launcherTask) {
+                    Start-ScheduledTask -TaskName $launcherTask.TaskName -ErrorAction SilentlyContinue
+                } elseif (Get-Service -Name 'TetherlyDaemon' -ErrorAction SilentlyContinue) {
+                    Start-Service -Name 'TetherlyDaemon' -ErrorAction SilentlyContinue
+                } else {
+                    Write-Warning 'Rollback warning: neither TetherlySystemLauncher nor TetherlyDaemon found'
+                }
+                $rollbackHealthy = $false
+                for ($r = 0; $r -lt 20; $r++) {
+                    Start-Sleep -Milliseconds 500
+                    try {
+                        $rh = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/health" -TimeoutSec 2 -ErrorAction Stop
+                        if ($rh.ok) {
+                            $rollbackHealthy = $true
+                            break
+                        }
+                    } catch {
+                        # Retry while rolled-back daemon boots
+                    }
+                }
+                if ($rollbackHealthy) {
+                    $rollbackNote = 'previous daemon restored and passed /api/v1/health'
+                    Write-Warning "Rollback verified: $rollbackNote"
+                } else {
+                    $rollbackNote = 'previous daemon restored, but /api/v1/health did not recover within 10s'
+                    Write-Warning "Rollback warning: $rollbackNote"
+                }
             }
         } else {
             $rollbackNote = 'matching tetherly.exe.old.* backup not found'
@@ -674,7 +721,9 @@ foreach ($dir in $targetDirs) {
 
 if (-not $SkipShellMsi -and $msiDownload) {
     Write-Host "==> Installing Tauri desktop shell via $msiAsset..."
-    Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and (Resolve-RegisteredShellPath -CommandLine ('"' + $_.Path + '"')) } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
     $tempMsi = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi")
     $msiLog = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi.log")
@@ -695,7 +744,9 @@ if (-not $SkipShellMsi -and $msiDownload) {
     Write-Host "    MSI exit=$($msiProc.ExitCode), tetherly:// -> $schemeCmd (resolved: $resolvedShell)"
 }
 
-if (-not (Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue)) {
+$runningTetherlyShell = @(Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and (Resolve-RegisteredShellPath -CommandLine ('"' + $_.Path + '"')) })
+if ($runningTetherlyShell.Count -eq 0) {
     Write-Host '==> Relaunching desktop tray shell as interactive user...'
     try {
         $schemeCmd = Get-RegisteredTetherlyCommand

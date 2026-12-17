@@ -144,6 +144,10 @@ const SCREEN_QUEUE_DEPTH: usize = 384;
 /// the same semaphore so alternate paths cannot multiply pre-auth sockets.
 const FILE_HANDLER_LIMIT: usize = 32;
 
+/// Process-wide admission cap for inbound Noise handshake/channel tasks across
+/// control, input, and screen listeners (LAN + overlay).
+const HANDSHAKE_ADMISSION_LIMIT: usize = 128;
+
 #[derive(Clone)]
 
 pub struct NodeConfig {
@@ -738,8 +742,8 @@ struct Shared {
     /// Bottleneck-driven autonomous tuner mode (ADR-100).
     screen_tuning_mode: Mutex<ScreenTunerMode>,
     screen_tuning_stats: Mutex<ScreenTuningReport>,
-    /// Active screen session recording (ADR-101).
-    screen_recording: Mutex<Option<ScreenRecordingSession>>,
+    /// Active screen session recording worker (ADR-101).
+    screen_recording: Mutex<Option<screen_media::ScreenRecordingSessionHandle>>,
     /// Peer disclosed recording state via ControlMsg::SetRecordingState (ADR-101).
     screen_peer_recording: std::sync::atomic::AtomicBool,
     /// Viewer-side: the host answered our `Start` with the refusal `Stop`
@@ -814,6 +818,8 @@ struct Shared {
     screen_metric_counter: AtomicU64,
     /// Reference frame for objective visual quality metric distortion evaluation (v2.24 / ADR-110).
     screen_metric_ref_frame: std::sync::Arc<std::sync::RwLock<Option<tetherly_core::ScreenFrame>>>,
+    /// Bounds concurrent background MSE/PSNR/SSIM workers so 4K frames cannot pile up.
+    screen_metric_admission: Arc<Semaphore>,
     /// Active screen autonomous closed-loop QoE adaptation controller (v2.25 / ADR-111).
     screen_qoe_controller: std::sync::Arc<std::sync::RwLock<tetherly_core::ScreenQoeController>>,
     /// Screen Streaming Progressive Intra-Refresh (PIR) configuration (v2.26 / ADR-112).
@@ -1034,6 +1040,8 @@ struct Shared {
     /// listeners share this semaphore so alternate paths cannot multiply the
     /// number of pre-auth sockets beyond the process-wide bound.
     file_admission: Arc<Semaphore>,
+    /// Global admission budget for inbound control/input/screen handlers.
+    handshake_admission: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
     requested_exit_code: AtomicI32,
     overlay: Mutex<OverlayStatus>,
@@ -1455,7 +1463,7 @@ impl Shared {
         }
     }
 
-    pub fn record_quality_metric(&self, frame: &tetherly_core::ScreenFrame) {
+    pub fn record_quality_metric(self: &Arc<Self>, frame: &tetherly_core::ScreenFrame) {
         let (enabled, sample_interval) = {
             let cfg = self.screen_quality_metric_config.read().unwrap();
             let qoe_active = self
@@ -1470,112 +1478,149 @@ impl Shared {
             return;
         }
 
-        let mut ref_guard = self.screen_metric_ref_frame.write().unwrap();
-        match ref_guard.as_ref() {
-            None => {
-                *ref_guard = Some(frame.clone());
-            }
-            Some(ref_frame) => {
-                if ref_frame.rect.w != frame.rect.w
-                    || ref_frame.rect.h != frame.rect.h
-                    || ref_frame.format != frame.format
-                {
+        let ref_snapshot = {
+            let mut ref_guard = self.screen_metric_ref_frame.write().unwrap();
+            match ref_guard.as_ref() {
+                None => {
                     *ref_guard = Some(frame.clone());
                     return;
                 }
-                let count = self
-                    .screen_metric_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if (count + 1) % (sample_interval as u64) == 0 {
-                    if let (Ok(mse), Ok(psnr), Ok(ssim)) = (
-                        frame.compute_mse(ref_frame),
-                        frame.compute_psnr(ref_frame),
-                        frame.compute_ssim(ref_frame),
-                    ) {
-                        let mut state = self.screen_quality_metric_state.write().unwrap();
-                        state.evaluated_frames += 1;
-                        state.sum_mse += mse;
-                        state.sum_psnr_db += psnr;
-                        state.sum_ssim += ssim;
-                        state.last_psnr_db = psnr;
-                        state.last_ssim = ssim;
-
-                        // ADR-111 / v2.25: Autonomous Closed-Loop QoE Adaptation
-                        let now_us = self.clock.unix_us();
-                        let metric_rep = tetherly_core::ScreenQualityMetricReport {
-                            ok: true,
-                            enabled: true,
-                            sample_interval,
-                            evaluated_frames: state.evaluated_frames,
-                            avg_mse: state.sum_mse / (state.evaluated_frames as f64),
-                            avg_psnr_db: state.sum_psnr_db / (state.evaluated_frames as f64),
-                            avg_ssim: state.sum_ssim / (state.evaluated_frames as f64),
-                            last_psnr_db: psnr,
-                            last_ssim: ssim,
-                            quality_warning: psnr < 30.0 || ssim < 0.85,
-                        };
-                        let action = {
-                            let mut qoe = self.screen_qoe_controller.write().expect("screen_qoe");
-                            qoe.evaluate(&metric_rep, now_us)
-                        };
-                        match action {
-                            tetherly_core::ScreenQoeAction::Hold => {}
-                            tetherly_core::ScreenQoeAction::BoostBitrate => {
-                                // QoE adjustment is best-effort: a poisoned
-                                // engine lock (an invariant bug elsewhere)
-                                // must degrade quality adaptation, not panic
-                                // the frame-pump task and freeze the stream.
-                                let mut engine = self.screen_engine_recovered();
-                                let cur = engine.bitrate_bps();
-                                let boosted = (cur.saturating_mul(120) / 100)
-                                    .min(tetherly_core::SCREEN_BITRATE_MAX_BPS);
-                                engine.set_bitrate_bps(boosted);
-                                if let Some(sel) = &self.screen_encode_codec {
-                                    sel.set_bitrate_bps(boosted);
-                                }
-                                self.screen_source.set_bitrate_bps(boosted);
-                            }
-                            tetherly_core::ScreenQoeAction::UpgradeScale => {
-                                let mut engine = self.screen_engine_recovered();
-                                let cur = engine.scale_pct();
-                                if cur < 100 {
-                                    engine.set_scale_pct(100);
-                                    if let Some(sel) = &self.screen_encode_codec {
-                                        sel.set_scale_pct(100);
-                                    }
-                                    self.screen_source.set_scale_pct(100);
-                                }
-                            }
-                            tetherly_core::ScreenQoeAction::LowerQp => {
-                                let mut engine = self.screen_engine_recovered();
-                                let (min_qp, max_qp) = engine.qp_range();
-                                let new_min = min_qp.saturating_sub(4).max(10);
-                                let new_max = max_qp.saturating_sub(4).max(20);
-                                engine.set_qp_range(new_min, new_max);
-                            }
-                            tetherly_core::ScreenQoeAction::ForceKeyframe => {
-                                let mut engine = self.screen_engine_recovered();
-                                let _ =
-                                    engine.on_control(tetherly_core::ControlMsg::KeyframeRequest);
-                                drop(engine);
-                                self.screen_source.force_idr();
-                                if let Some(sel) = &self.screen_encode_codec {
-                                    sel.force_idr();
-                                }
-                            }
-                            tetherly_core::ScreenQoeAction::FallbackThrottle => {
-                                let mut engine = self.screen_engine_recovered();
-                                let cur = engine.fps_target();
-                                let new_fps = cur.saturating_sub(5).max(15);
-                                engine.set_fps(new_fps);
-                                if let Some(sel) = &self.screen_encode_codec {
-                                    sel.set_fps(new_fps);
-                                }
-                                self.screen_source.set_fps(new_fps);
-                            }
-                        }
+                Some(ref_frame) => {
+                    if ref_frame.rect.w != frame.rect.w
+                        || ref_frame.rect.h != frame.rect.h
+                        || ref_frame.format != frame.format
+                    {
+                        *ref_guard = Some(frame.clone());
+                        return;
                     }
+                    let count = self
+                        .screen_metric_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let due = (count + 1) % (sample_interval as u64) == 0;
+                    let prev = due.then(|| ref_frame.clone());
                     *ref_guard = Some(frame.clone());
+                    match prev {
+                        Some(p) => p,
+                        None => return,
+                    }
+                }
+            }
+        };
+
+        let Ok(permit) = self.screen_metric_admission.clone().try_acquire_owned() else {
+            return;
+        };
+        let rt = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt_handle.lock().ok().and_then(|g| g.clone()));
+        let frame_owned = frame.clone();
+        let shared = Arc::clone(self);
+        if let Some(handle) = rt {
+            handle.spawn_blocking(move || {
+                let _permit = permit;
+                shared.compute_and_apply_quality_metric(
+                    &frame_owned,
+                    &ref_snapshot,
+                    sample_interval,
+                );
+            });
+        } else {
+            drop(permit);
+            self.compute_and_apply_quality_metric(&frame_owned, &ref_snapshot, sample_interval);
+        }
+    }
+
+    fn compute_and_apply_quality_metric(
+        &self,
+        frame: &tetherly_core::ScreenFrame,
+        ref_frame: &tetherly_core::ScreenFrame,
+        sample_interval: u8,
+    ) {
+        if let (Ok(mse), Ok(psnr), Ok(ssim)) = (
+            frame.compute_mse(ref_frame),
+            frame.compute_psnr(ref_frame),
+            frame.compute_ssim(ref_frame),
+        ) {
+            let mut state = self.screen_quality_metric_state.write().unwrap();
+            state.evaluated_frames += 1;
+            state.sum_mse += mse;
+            state.sum_psnr_db += psnr;
+            state.sum_ssim += ssim;
+            state.last_psnr_db = psnr;
+            state.last_ssim = ssim;
+
+            // ADR-111 / v2.25: Autonomous Closed-Loop QoE Adaptation
+            let now_us = self.clock.unix_us();
+            let metric_rep = tetherly_core::ScreenQualityMetricReport {
+                ok: true,
+                enabled: true,
+                sample_interval,
+                evaluated_frames: state.evaluated_frames,
+                avg_mse: state.sum_mse / (state.evaluated_frames as f64),
+                avg_psnr_db: state.sum_psnr_db / (state.evaluated_frames as f64),
+                avg_ssim: state.sum_ssim / (state.evaluated_frames as f64),
+                last_psnr_db: psnr,
+                last_ssim: ssim,
+                quality_warning: psnr < 30.0 || ssim < 0.85,
+            };
+            drop(state);
+            let action = {
+                let mut qoe = self.screen_qoe_controller.write().expect("screen_qoe");
+                qoe.evaluate(&metric_rep, now_us)
+            };
+            match action {
+                tetherly_core::ScreenQoeAction::Hold => {}
+                tetherly_core::ScreenQoeAction::BoostBitrate => {
+                    // QoE adjustment is best-effort: a poisoned
+                    // engine lock (an invariant bug elsewhere)
+                    // must degrade quality adaptation, not panic
+                    // the frame-pump task and freeze the stream.
+                    let mut engine = self.screen_engine_recovered();
+                    let cur = engine.bitrate_bps();
+                    let boosted =
+                        (cur.saturating_mul(120) / 100).min(tetherly_core::SCREEN_BITRATE_MAX_BPS);
+                    engine.set_bitrate_bps(boosted);
+                    if let Some(sel) = &self.screen_encode_codec {
+                        sel.set_bitrate_bps(boosted);
+                    }
+                    self.screen_source.set_bitrate_bps(boosted);
+                }
+                tetherly_core::ScreenQoeAction::UpgradeScale => {
+                    let mut engine = self.screen_engine_recovered();
+                    let cur = engine.scale_pct();
+                    if cur < 100 {
+                        engine.set_scale_pct(100);
+                        if let Some(sel) = &self.screen_encode_codec {
+                            sel.set_scale_pct(100);
+                        }
+                        self.screen_source.set_scale_pct(100);
+                    }
+                }
+                tetherly_core::ScreenQoeAction::LowerQp => {
+                    let mut engine = self.screen_engine_recovered();
+                    let (min_qp, max_qp) = engine.qp_range();
+                    let new_min = min_qp.saturating_sub(4).max(10);
+                    let new_max = max_qp.saturating_sub(4).max(20);
+                    engine.set_qp_range(new_min, new_max);
+                }
+                tetherly_core::ScreenQoeAction::ForceKeyframe => {
+                    let mut engine = self.screen_engine_recovered();
+                    let _ = engine.on_control(tetherly_core::ControlMsg::KeyframeRequest);
+                    drop(engine);
+                    self.screen_source.force_idr();
+                    if let Some(sel) = &self.screen_encode_codec {
+                        sel.force_idr();
+                    }
+                }
+                tetherly_core::ScreenQoeAction::FallbackThrottle => {
+                    let mut engine = self.screen_engine_recovered();
+                    let cur = engine.fps_target();
+                    let new_fps = cur.saturating_sub(5).max(15);
+                    engine.set_fps(new_fps);
+                    if let Some(sel) = &self.screen_encode_codec {
+                        sel.set_fps(new_fps);
+                    }
+                    self.screen_source.set_fps(new_fps);
                 }
             }
         }
@@ -1620,6 +1665,9 @@ where
     let local_addr = listener.local_addr().ok();
     tokio::spawn(async move {
         loop {
+            if *stop.borrow() {
+                break;
+            }
             tokio::select! {
                 _ = stop.changed() => {
                     if *stop.borrow() {
@@ -1629,10 +1677,23 @@ where
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, addr)) => {
+                            let Ok(permit) = node.shared.handshake_admission.clone().try_acquire_owned() else {
+                                debug!(%addr, label, "handshake admission saturated; dropping connection");
+                                drop(stream);
+                                continue;
+                            };
                             let node = node.clone_handle();
                             let handler = handler.clone();
+                            let mut handler_stop = node.shared.shutdown.subscribe();
                             tokio::spawn(async move {
-                                if let Err(e) = handler(node, stream, addr).await {
+                                let result = tokio::select! {
+                                    _ = wait_for_shutdown(&mut handler_stop) => Ok(()),
+                                    result = async move {
+                                        let _permit = permit;
+                                        handler(node, stream, addr).await
+                                    } => result,
+                                };
+                                if let Err(e) = result {
                                     debug!(%e, %addr, label, "channel");
                                 }
                             });
@@ -2351,3 +2412,90 @@ impl Node {
 mod domain_tests;
 #[cfg(test)]
 pub(crate) use domain_tests::*;
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handshake_admission_cap_bounds_concurrent_connections_at_128() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("hs-admission-cap");
+        assert_eq!(
+            node.shared.handshake_admission.available_permits(),
+            HANDSHAKE_ADMISSION_LIMIT
+        );
+        let mut held = Vec::with_capacity(HANDSHAKE_ADMISSION_LIMIT);
+        for _ in 0..HANDSHAKE_ADMISSION_LIMIT {
+            held.push(
+                node.shared
+                    .handshake_admission
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("permit within 128 budget"),
+            );
+        }
+        assert!(
+            node.shared
+                .handshake_admission
+                .clone()
+                .try_acquire_owned()
+                .is_err(),
+            "129th connection must fast-drop via try_acquire_owned"
+        );
+        drop(held);
+        assert_eq!(
+            node.shared.handshake_admission.available_permits(),
+            HANDSHAKE_ADMISSION_LIMIT
+        );
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn record_quality_metric_offloads_math_to_blocking_pool() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("quality-metric-offload");
+        {
+            let mut cfg = node.shared.screen_quality_metric_config.write().unwrap();
+            cfg.enabled = true;
+            cfg.sample_interval = 1;
+        }
+        let rect = tetherly_core::ScreenRect::new(0, 0, 8, 8).unwrap();
+        let f1 = tetherly_core::ScreenFrame::raw(
+            1,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![10u8; 8 * 8 * 4],
+        )
+        .unwrap();
+        let f2 = tetherly_core::ScreenFrame::raw(
+            2,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![20u8; 8 * 8 * 4],
+        )
+        .unwrap();
+        node.shared.record_quality_metric(&f1);
+        node.shared.record_quality_metric(&f2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if node
+                    .shared
+                    .screen_quality_metric_state
+                    .read()
+                    .unwrap()
+                    .evaluated_frames
+                    >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("offloaded metric evaluation must finish cleanly");
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

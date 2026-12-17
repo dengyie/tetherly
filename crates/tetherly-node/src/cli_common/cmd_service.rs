@@ -134,27 +134,28 @@ Remove-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -ErrorAction SilentlyCont
 New-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort '45717-45720' -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','100.64.0.0/10') -Profile Any | Out-Null
 Remove-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -RemoteAddress @('LocalSubnet','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -Profile Any | Out-Null
+if ((Get-Item -LiteralPath $env:ProgramData -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Refusing reparse point at $env:ProgramData" }}
 $sysRoot = Join-Path $env:ProgramData 'Tetherly'
 if (-not (Test-Path -LiteralPath $sysRoot)) {{ New-Item -ItemType Directory -Force -Path $sysRoot | Out-Null }}
-if ((Get-Item -LiteralPath $sysRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Refusing reparse point at $sysRoot" }}
+$rootItem = Get-Item -LiteralPath $sysRoot -Force
+if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $rootItem.PSIsContainer) {{ throw "Refusing non-directory or reparse point at $sysRoot" }}
 $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
 $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
 $rootAcl = Get-Acl -LiteralPath $sysRoot
 $rootOwner = $rootAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
-$rootDirty = ($rootOwner -ne $sysSid -and $rootOwner -ne $adminSid)
-if (-not $rootDirty) {{
-  foreach ($r in $rootAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {{
-    if ($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $r.IdentityReference -ne $sysSid -and $r.IdentityReference -ne $adminSid) {{
-      if (($r.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or ($r.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {{
-        $rootDirty = $true; break
-      }}
+if ($rootOwner -ne $sysSid -and $rootOwner -ne $adminSid) {{ throw "Refusing untrusted owner on $sysRoot ($rootOwner)" }}
+$rootDirty = $false
+$writeMask = [int64]([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership') -bor [int64]0x50000000
+foreach ($r in $rootAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {{
+  if ($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $r.IdentityReference -ne $sysSid -and $r.IdentityReference -ne $adminSid) {{
+    if ((([int64]$r.FileSystemRights) -band $writeMask) -ne 0 -or ($r.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {{
+      $rootDirty = $true; break
     }}
   }}
 }}
 if ($rootDirty) {{
   $newRootAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $newRootAcl.SetAccessRuleProtection($true, $false)
-  if ($rootOwner -ne $sysSid -and $rootOwner -ne $adminSid) {{ $newRootAcl.SetOwner($adminSid) }}
   $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
   $prop = [System.Security.AccessControl.PropagationFlags]::None
   $alw = [System.Security.AccessControl.AccessControlType]::Allow
@@ -164,11 +165,12 @@ if ($rootDirty) {{
 }}
 $updatesDir = Join-Path $sysRoot 'updates'
 if (-not (Test-Path -LiteralPath $updatesDir)) {{ New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null }}
-if ((Get-Item -LiteralPath $updatesDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Refusing reparse point at $updatesDir" }}
+$updItem = Get-Item -LiteralPath $updatesDir -Force
+if (($updItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $updItem.PSIsContainer) {{ throw "Refusing non-directory or reparse point at $updatesDir" }}
+$updOwner = (Get-Acl -LiteralPath $updatesDir).GetOwner([System.Security.Principal.SecurityIdentifier])
+if ($updOwner -ne $sysSid -and $updOwner -ne $adminSid) {{ throw "Refusing untrusted owner on $updatesDir ($updOwner)" }}
 $updAcl = New-Object System.Security.AccessControl.DirectorySecurity
 $updAcl.SetAccessRuleProtection($true, $false)
-$updOwner = (Get-Acl -LiteralPath $updatesDir).GetOwner([System.Security.Principal.SecurityIdentifier])
-if ($updOwner -ne $sysSid -and $updOwner -ne $adminSid) {{ $updAcl.SetOwner($adminSid) }}
 $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
 $prop = [System.Security.AccessControl.PropagationFlags]::None
 $alw = [System.Security.AccessControl.AccessControlType]::Allow
@@ -225,6 +227,12 @@ mod windows_script_tests {
         assert!(ps.contains("DumpCount"));
         assert!(ps.contains("Join-Path $sysRoot 'updates'"));
         assert!(ps.contains("ReparsePoint"));
+        assert!(ps.contains("0x50000000"));
+        assert!(ps.contains("S-1-5-18"));
+        assert!(ps.contains("S-1-5-32-544"));
+        assert!(!ps.contains("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"));
+        assert!(ps.contains("Refusing untrusted owner"));
+        assert!(!ps.contains(".SetOwner("));
     }
 
     #[test]
