@@ -100,10 +100,9 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::OutboxUpdated { .. }
         | E::OutboxCleared { .. } => invalidate(Topic::Transfers),
         E::ShelfChanged { .. } => invalidate(Topic::Shelf),
-        E::InboxFileDeleted { .. }
-        | E::InboxCleared { .. }
-        | E::InboxFileOpened { .. }
-        | E::HandoffInboxUpdated { .. } => invalidate(Topic::Inbox),
+        E::InboxFileDeleted { .. } | E::InboxCleared { .. } | E::InboxFileOpened { .. } => {
+            invalidate(Topic::Inbox)
+        }
         E::Candidate { .. }
         | E::CandidateExpired { .. }
         | E::CandidateDismissed { .. }
@@ -112,6 +111,7 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::MessageSent { .. }
         | E::ResourceHandoffReceived { .. }
         | E::ResourceHandoffDispatched { .. }
+        | E::HandoffInboxUpdated { .. }
         | E::NotificationBannerSent { .. } => invalidate(Topic::Activity),
         E::ClipboardSynced { .. }
         | E::ClipboardDelivery { .. }
@@ -135,7 +135,8 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::AudioRoutingPolicyChanged { .. }
         | E::CameraPolicyChanged { .. }
         | E::MicrophonePolicyChanged { .. }
-        | E::BenchPolicyChanged { .. } => invalidate(Topic::Settings),
+        | E::BenchPolicyChanged { .. }
+        | E::RelayStatusChanged { .. } => invalidate(Topic::Settings),
         // Diagnostics, transient sessions and feature telemetry: not part of
         // the v1 resource model; they are forwarded verbatim as `diagnostic`
         // events by the hub (§216), see `diagnostic_payload`.
@@ -335,7 +336,21 @@ mod tests {
             vec![Mark::new(Key::Invalidate(Topic::Activity), false)]
         );
         assert_eq!(
+            marks(UiEvent::handoff_inbox_updated("opened", Some("ho_1"), 1, 1)),
+            vec![Mark::new(Key::Invalidate(Topic::Activity), false)]
+        );
+        assert_eq!(
             marks(UiEvent::FileAutoAcceptChanged { enabled: true }),
+            vec![Mark::new(Key::Invalidate(Topic::Settings), false)]
+        );
+        assert_eq!(
+            marks(UiEvent::RelayStatusChanged {
+                enabled: true,
+                connected: false,
+                transport_mode: Some("tls".into()),
+                failure_category: Some("tls_certificate".into()),
+                timestamp_ms: 1,
+            }),
             vec![Mark::new(Key::Invalidate(Topic::Settings), false)]
         );
     }

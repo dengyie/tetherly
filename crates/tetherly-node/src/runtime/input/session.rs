@@ -763,6 +763,7 @@ impl Node {
                 ),
                 true,
             );
+            self.spawn_session_heartbeat(&frame.session_id);
             return;
         }
 
@@ -1323,6 +1324,10 @@ impl Node {
             let peer = DeviceId::parse(&s.peer_id).ok();
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            self.clear_reverse_mirror(Some(&s.session_id));
+            if s.peer_id == "airplay" {
+                self.shared.airplay.stop();
+            }
             self.reset_embedded_session_flags();
             if self
                 .shared

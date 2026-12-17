@@ -642,6 +642,13 @@ impl Node {
                 }
             }
         }
+        if let Ok(mut guard) = self.shared.remote_session.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.state.peer_id == peer {
+                    session.state.last_activity_ms = now_ms;
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------

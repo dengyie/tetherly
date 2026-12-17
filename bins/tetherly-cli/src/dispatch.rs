@@ -515,6 +515,9 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
                     .await?;
             }
         },
+        Cmd::Relay { action } => {
+            cmd_relay::relay(action).await?;
+        }
     }
     Ok(())
 }

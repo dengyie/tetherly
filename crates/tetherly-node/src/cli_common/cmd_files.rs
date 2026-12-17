@@ -13,6 +13,27 @@ fn admin_auth_hint(code: u16) -> &'static str {
     }
 }
 
+/// The daemon hashes files synchronously before replying on `/api/v1/transfers*`.
+/// Share the extended `FILE_SEND_REQUEST_TIMEOUT` budget across single, multi,
+/// and batch sends so large files do not hit the default 30s loopback timeout.
+async fn post_file_transfer(ui_port: u16, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    const FILE_SEND_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+    crate::loopback_post_with_deadlines(
+        ui_port,
+        path,
+        body,
+        FILE_SEND_CONNECT,
+        tetherly_loopback::FILE_SEND_REQUEST_TIMEOUT,
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+             start one with `tetherly --data-dir <dir> run` first"
+        )
+    })
+}
+
 /// `tetherly send` -- Send arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
@@ -51,14 +72,8 @@ pub async fn send(
             });
             let bytes = serde_json::to_vec(&payload)?;
             // §162b: v1 transfers resource — the multi (selector) send.
-            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/transfers/multi", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                         start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) =
+                post_file_transfer(ui_port, "/api/v1/transfers/multi", &bytes).await?;
             if code != 200 {
                 anyhow::bail!(
                     "node refused targeted file send (HTTP {code}): {}{}",
@@ -140,27 +155,8 @@ pub async fn send(
             "peer": peer,
         });
         let bytes = serde_json::to_vec(&payload)?;
-        // The daemon hashes the whole file before answering POST /transfers
-        // (the transfer id is content-addressed) — the default 30s budget
-        // fails large sends on loaded machines while the transfer actually
-        // completes: a false failure. Give the hash a wide deadline.
-        const FILE_SEND_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
-        const FILE_SEND_REQUEST: std::time::Duration = tetherly_loopback::FILE_SEND_REQUEST_TIMEOUT;
         // §162b: v1 transfers resource — the single-peer send.
-        let (code, resp) = crate::loopback_post_with_deadlines(
-            ui_port,
-            "/api/v1/transfers",
-            &bytes,
-            FILE_SEND_CONNECT,
-            FILE_SEND_REQUEST,
-        )
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        let (code, resp) = post_file_transfer(ui_port, "/api/v1/transfers", &bytes).await?;
         if code != 200 {
             anyhow::bail!(
                 "node refused file send (HTTP {code}): {}{}",
@@ -260,14 +256,7 @@ pub async fn send(
         });
         let bytes = serde_json::to_vec(&payload)?;
         // §162b: v1 transfers resource — the batch (one peer, many files).
-        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/transfers/batch", &bytes)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+        let (code, resp) = post_file_transfer(ui_port, "/api/v1/transfers/batch", &bytes).await?;
         if code != 200 {
             anyhow::bail!(
                 "node refused batch file send (HTTP {code}): {}{}",

@@ -915,6 +915,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: UpdateCmd,
     },
+    /// Query or configure self-hosted blind relay registration.
+    Relay {
+        #[command(subcommand)]
+        action: RelayCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1080,6 +1085,61 @@ mod tests {
                 Err(err) => err,
             };
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        });
+    }
+
+    #[test]
+    fn relay_subcommand_parses_status_and_config_flags() {
+        with_deep_stack(|| {
+            let status = Cli::try_parse_from([
+                "tetherly-cli",
+                "relay",
+                "status",
+                "--json",
+                "--ui-port",
+                "45799",
+            ])
+            .expect("relay status must parse");
+            assert!(matches!(
+                status.cmd,
+                Cmd::Relay {
+                    action: RelayCmd::Status {
+                        json: true,
+                        ui_port: 45799
+                    }
+                }
+            ));
+
+            let cfg = Cli::try_parse_from([
+                "tetherly-cli",
+                "relay",
+                "config",
+                "--enabled",
+                "true",
+                "--addr",
+                "relay+tls://relay.example.test:45722",
+                "--token",
+                "tok123",
+            ])
+            .expect("relay config must parse");
+            match cfg.cmd {
+                Cmd::Relay {
+                    action:
+                        RelayCmd::Config {
+                            enabled: Some(true),
+                            addr,
+                            token,
+                            ..
+                        },
+                } => {
+                    assert_eq!(
+                        addr.as_deref(),
+                        Some("relay+tls://relay.example.test:45722")
+                    );
+                    assert_eq!(token.as_deref(), Some("tok123"));
+                }
+                _ => panic!("unexpected parsed cmd"),
+            }
         });
     }
 }

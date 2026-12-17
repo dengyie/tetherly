@@ -1813,6 +1813,8 @@ impl Node {
             let mut audio_player: Option<crate::screen::audio::DesktopAudioPlayer> = None;
             let mut twcc_pending_since_us: Option<u64> = None;
             let mut was_playout_active = false;
+            let mut last_session_touch_ms: u64 = 0;
+            const SESSION_ACTIVITY_TOUCH_INTERVAL_MS: u64 = 5_000;
             let close_reason: &'static str;
             loop {
                 let playout_active = Self::client_playout_tick_active(
@@ -2811,6 +2813,11 @@ impl Node {
                                                 && sf.seq > receiver.last_seq() + 1;
                                             match receiver.apply(&sf) {
                                                 Ok(acked) => {
+                                                    node.touch_remote_session_for_peer_throttled(
+                                                        peer_id.as_str(),
+                                                        &mut last_session_touch_ms,
+                                                        SESSION_ACTIVITY_TOUCH_INTERVAL_MS,
+                                                    );
                                                     *node
                                                         .shared
                                                         .screen_rx_stats
@@ -2894,19 +2901,26 @@ impl Node {
                                         }
                                         if awaiting_h264_idr {
                                             if !is_idr {
-                                                if let Ok(Some(ack_seq)) = receiver.apply(&sf) {
-                                                    *node
-                                                        .shared
-                                                        .screen_rx_stats
-                                                        .lock()
-                                                        .expect("screen rx") = receiver.stats();
-                                                    let ack = ControlMsg::Ack { seq: ack_seq };
-                                                    if let Ok(f) = ack.to_frame() {
-                                                        let a_len = (f.payload.len() + 12) as u64;
-                                                        if sess.send_bounded(f).await.is_ok() {
-                                                            node.shared
-                                                                .telemetry
-                                                                .record_screen_tx(a_len);
+                                                if let Ok(opt_seq) = receiver.apply(&sf) {
+                                                    node.touch_remote_session_for_peer_throttled(
+                                                        peer_id.as_str(),
+                                                        &mut last_session_touch_ms,
+                                                        SESSION_ACTIVITY_TOUCH_INTERVAL_MS,
+                                                    );
+                                                    if let Some(ack_seq) = opt_seq {
+                                                        *node
+                                                            .shared
+                                                            .screen_rx_stats
+                                                            .lock()
+                                                            .expect("screen rx") = receiver.stats();
+                                                        let ack = ControlMsg::Ack { seq: ack_seq };
+                                                        if let Ok(f) = ack.to_frame() {
+                                                            let a_len = (f.payload.len() + 12) as u64;
+                                                            if sess.send_bounded(f).await.is_ok() {
+                                                                node.shared
+                                                                    .telemetry
+                                                                    .record_screen_tx(a_len);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2967,14 +2981,21 @@ impl Node {
                                                     codec_tag,
                                                     "screen decoder buffered frame without output; acknowledging"
                                                 );
-                                                if let Ok(Some(ack_seq)) = receiver.apply(&sf) {
-                                                    *node.shared.screen_rx_stats.lock().expect("screen rx") =
-                                                        receiver.stats();
-                                                    let ack = ControlMsg::Ack { seq: ack_seq };
-                                                    if let Ok(f) = ack.to_frame() {
-                                                        let a_len = (f.payload.len() + 12) as u64;
-                                                        if sess.send_bounded(f).await.is_ok() {
-                                                            node.shared.telemetry.record_screen_tx(a_len);
+                                                if let Ok(opt_seq) = receiver.apply(&sf) {
+                                                    node.touch_remote_session_for_peer_throttled(
+                                                        peer_id.as_str(),
+                                                        &mut last_session_touch_ms,
+                                                        SESSION_ACTIVITY_TOUCH_INTERVAL_MS,
+                                                    );
+                                                    if let Some(ack_seq) = opt_seq {
+                                                        *node.shared.screen_rx_stats.lock().expect("screen rx") =
+                                                            receiver.stats();
+                                                        let ack = ControlMsg::Ack { seq: ack_seq };
+                                                        if let Ok(f) = ack.to_frame() {
+                                                            let a_len = (f.payload.len() + 12) as u64;
+                                                            if sess.send_bounded(f).await.is_ok() {
+                                                                node.shared.telemetry.record_screen_tx(a_len);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -3914,6 +3935,11 @@ impl Node {
                                         && present_frame.seq > receiver.last_seq() + 1;
                                     match receiver.apply(&present_frame) {
                                         Ok(acked) => {
+                                            node.touch_remote_session_for_peer_throttled(
+                                                peer_id.as_str(),
+                                                &mut last_session_touch_ms,
+                                                SESSION_ACTIVITY_TOUCH_INTERVAL_MS,
+                                            );
                                             // The default sink is the
                                             // observer itself (shared
                                             // inner), so presenting once

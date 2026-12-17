@@ -53,6 +53,8 @@ struct ScanEntry {
     mode: u32,
     #[cfg(unix)]
     file_id: (u64, u64),
+    #[cfg(windows)]
+    file_id: Option<(u32, u32, u32)>,
 }
 
 impl ScanEntry {
@@ -83,6 +85,15 @@ impl ScanEntry {
             let _ = meta;
             false
         }
+    }
+
+    #[cfg(windows)]
+    fn windows_file_id_mismatch(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        let Some(expected) = self.file_id else {
+            return Ok(false);
+        };
+        let actual = windows_file_id_for_file(file)?;
+        Ok(actual != expected)
     }
 }
 
@@ -215,6 +226,24 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
         for child in
             read_filtered_children(&dir).map_err(|e| format!("无法读取 {}：{e}", dir.display()))?
         {
+            #[cfg(windows)]
+            let win_file_id = if child.kind == EntryKind::File {
+                let f = open_regular_file(&child.path)
+                    .map_err(|e| format!("无法打开 {}：{e}", child.path.display()))?;
+                let id = windows_file_id_for_file(&f)
+                    .map_err(|e| format!("无法校验 {}：{e}", child.path.display()))?;
+                Some(id)
+            } else {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if (child.meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!(
+                        "拒绝符号链接或重解析点目录 {}",
+                        child.path.display()
+                    ));
+                }
+                None
+            };
             let entry = ScanEntry {
                 path: child.path,
                 rel: rel.join(&child.name),
@@ -228,6 +257,8 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
                 mode: mode_of(&child.meta, child.kind),
                 #[cfg(unix)]
                 file_id: file_id_of(&child.meta),
+                #[cfg(windows)]
+                file_id: win_file_id,
             };
             if entries.len() >= MAX_ENTRIES {
                 return Err(format!("{} 文件过多（上限 {MAX_ENTRIES}）", src.display()));
@@ -332,7 +363,46 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        // Open reparse points directly so `BY_HANDLE_FILE_INFORMATION` verifies
+        // the object itself instead of transparently following NTFS symlinks/junctions.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     opts.open(path)
+}
+
+#[cfg(windows)]
+fn windows_file_id_for_file(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing reparse-point file",
+        ));
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_dir_is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 fn is_changed_open_error(err: &std::io::Error) -> bool {
@@ -360,6 +430,10 @@ fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
                     || mode_of(&meta, e.kind) != e.mode
                     || e.file_id_mismatch(&meta)
                 {
+                    return Err(changed(&e.path));
+                }
+                #[cfg(windows)]
+                if windows_dir_is_reparse_point(&meta) {
                     return Err(changed(&e.path));
                 }
                 if mtime_of(&meta) != e.mtime {
@@ -410,6 +484,13 @@ fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
                     || e.file_id_mismatch(&meta)
                 {
                     return Err(changed(&e.path));
+                }
+                #[cfg(windows)]
+                {
+                    let mismatch = e.windows_file_id_mismatch(&f).unwrap_or(true);
+                    if mismatch {
+                        return Err(changed(&e.path));
+                    }
                 }
                 let reader = ExactReader {
                     inner: std::io::Read::take(f, e.len),
@@ -1238,6 +1319,39 @@ mod tests {
         assert!(
             err.to_string().contains("被修改"),
             "write_tar must detect inode swap: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_file_swap_with_same_size_and_mtime_fails_write_tar() {
+        let root = temp("win-fileid-swap");
+        let src = root.join("F");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        std::fs::write(&file, b"abcd").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let scan = scan_dir(&src).unwrap();
+
+        // Replace `a.txt` with a distinct file that preserves identical length & mtime.
+        let replacement = root.join("replacement.txt");
+        std::fs::write(&replacement, b"wxyz").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+
+        let err = write_tar(&scan, Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("被修改"),
+            "write_tar must detect Windows file-id swap: {err}"
         );
 
         let _ = std::fs::remove_dir_all(root);

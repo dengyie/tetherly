@@ -983,6 +983,20 @@ impl AirPlayManager {
         binary_override: Option<String>,
         on_frame: Arc<dyn Fn(DepacketizedAu) + Send + Sync>,
     ) -> Result<AirPlayRuntimeStatus, CoreError> {
+        self.start_with_callbacks(data_dir, service_name, binary_override, on_frame, None)
+            .await
+    }
+
+    /// Start the external AirPlay sidecar process with optional exit callback
+    /// invoked when the active session's monitor task exits.
+    pub async fn start_with_callbacks(
+        &self,
+        data_dir: &Path,
+        service_name: Option<String>,
+        binary_override: Option<String>,
+        on_frame: Arc<dyn Fn(DepacketizedAu) + Send + Sync>,
+        on_exit: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
+    ) -> Result<AirPlayRuntimeStatus, CoreError> {
         let as_system = running_as_local_system();
         let roots = TrustedAirPlayRoots::from_env();
         if let Some(raw) = binary_override
@@ -1168,14 +1182,24 @@ impl AirPlayManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
 
-            if let Ok(mut st) = state.lock() {
+            let is_current = if let Ok(mut st) = state.lock() {
                 if st.session_id == session_id {
                     st.running = false;
                     st.rtp_port = None;
                     st.shutdown_tx = None;
-                    if let Some(err) = exit_err {
+                    if let Some(err) = exit_err.clone() {
                         st.last_error = Some(err);
                     }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_current {
+                if let Some(cb) = on_exit {
+                    cb(exit_err);
                 }
             }
         });
@@ -1207,6 +1231,16 @@ impl AirPlayManager {
             st.running = false;
             st.rtp_port = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_running_for_test(&self) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        let mut st = self.state.lock().expect("airplay state");
+        st.running = true;
+        st.rtp_port = Some(49152);
+        st.shutdown_tx = Some(tx);
+        rx
     }
 }
 

@@ -1100,6 +1100,7 @@ struct Shared {
     handoff_seq: AtomicU64,
     media_policy: Mutex<MediaControlPolicy>,
     local_media_state: Mutex<MediaStateFrame>,
+    media_executor: Mutex<Arc<dyn crate::runtime::media::MediaExecutor>>,
     peer_media_states: Mutex<HashMap<String, MediaStateFrame>>,
     media_cmd_seq: AtomicU64,
     battery_policy: Mutex<BatteryPolicy>,

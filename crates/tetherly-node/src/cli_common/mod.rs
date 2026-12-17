@@ -43,6 +43,7 @@ pub mod cmd_notify;
 pub mod cmd_peers;
 pub mod cmd_power;
 pub mod cmd_profile;
+pub mod cmd_relay;
 pub mod cmd_screen;
 pub mod cmd_screen_encoding;
 pub mod cmd_screen_overlay;

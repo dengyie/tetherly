@@ -10,9 +10,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tetherly_core::{CoreError, DeviceId, PathKind};
 use tetherly_net::relay::{
-    relay_accept, relay_dial, relay_register, RelayChannel, RelayEndpoint, RelayStream,
-    RELAY_HANDSHAKE_TIMEOUT,
+    classify_relay_error, endpoint_transport_mode, relay_accept, relay_dial, relay_register,
+    RelayChannel, RelayEndpoint, RelayFailureCategory, RelayStream, RELAY_HANDSHAKE_TIMEOUT,
 };
+use tetherly_net::session::SessionIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -27,6 +28,8 @@ static RELAY_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayRuntimeStatus {
     pub connected: bool,
+    pub transport_mode: Option<&'static str>,
+    pub failure_category: Option<RelayFailureCategory>,
     pub last_error: Option<String>,
 }
 
@@ -37,14 +40,18 @@ pub(crate) enum ChannelStream {
 
 impl ChannelStream {
     pub(crate) fn configure_low_latency_input(&self) {
-        if let Self::Direct(tcp) = self {
-            crate::platform::configure_low_latency_input_tcp(tcp);
+        match self {
+            Self::Direct(tcp) => crate::platform::configure_low_latency_input_tcp(tcp),
+            Self::Relay(s) => s.configure_low_latency(),
         }
     }
 
     pub(crate) fn configure_screen_tcp(&self) {
-        if let Self::Direct(tcp) = self {
-            let _ = tcp.set_nodelay(true);
+        match self {
+            Self::Direct(tcp) => {
+                let _ = tcp.set_nodelay(true);
+            }
+            Self::Relay(s) => s.configure_low_latency(),
         }
     }
 }
@@ -91,8 +98,9 @@ impl AsyncWrite for ChannelStream {
 
 impl tetherly_net::session::SessionIo for ChannelStream {
     fn configure_low_latency(&self) {
-        if let Self::Direct(tcp) = self {
-            tetherly_net::session::configure_low_latency_tcp(tcp);
+        match self {
+            Self::Direct(tcp) => tetherly_net::session::configure_low_latency_tcp(tcp),
+            Self::Relay(s) => s.configure_low_latency(),
         }
     }
 
@@ -182,6 +190,14 @@ impl Node {
             .clone()
     }
 
+    pub fn relay_runtime_status(&self) -> RelayRuntimeStatus {
+        self.shared
+            .relay_status
+            .lock()
+            .expect("relay_status")
+            .clone()
+    }
+
     pub fn relay_status_v1(&self) -> tetherly_api::RelayStatus {
         let cfg = self.shared.relay_config.lock().expect("relay_config");
         let st = self.shared.relay_status.lock().expect("relay_status");
@@ -258,10 +274,16 @@ impl Node {
             let mut config = self.shared.relay_config.lock().expect("relay_config");
             *config = next;
         }
+        let next_mode = status_config
+            .addr
+            .as_deref()
+            .and_then(endpoint_transport_mode);
         let was_connected = {
             let mut st = self.shared.relay_status.lock().expect("relay_status");
             let prev = st.connected;
             st.connected = false;
+            st.transport_mode = next_mode;
+            st.failure_category = None;
             st.last_error = None;
             prev
         };
@@ -270,6 +292,13 @@ impl Node {
                 message: "relay_status: reconnecting".to_string(),
             });
         }
+        self.emit(UiEvent::RelayStatusChanged {
+            enabled: status_config.enabled,
+            connected: false,
+            transport_mode: next_mode.map(str::to_string),
+            failure_category: None,
+            timestamp_ms: self.shared.clock.unix_ms(),
+        });
         self.shared.relay_notify.notify_one();
         Ok(tetherly_api::RelayStatus {
             enabled: status_config.enabled,
@@ -317,14 +346,26 @@ impl Node {
                 let Some(relay_addr) = addr.filter(|_| cfg.enabled) else {
                     let changed = {
                         let mut st = node.shared.relay_status.lock().expect("relay_status");
-                        let was_active = st.connected || st.last_error.is_some();
+                        let was_active = st.connected
+                            || st.last_error.is_some()
+                            || st.failure_category.is_some()
+                            || st.transport_mode.is_some();
                         st.connected = false;
+                        st.transport_mode = None;
+                        st.failure_category = None;
                         st.last_error = None;
                         was_active
                     };
                     if changed {
                         node.emit(UiEvent::Status {
                             message: "relay_status: disabled".to_string(),
+                        });
+                        node.emit(UiEvent::RelayStatusChanged {
+                            enabled: false,
+                            connected: false,
+                            transport_mode: None,
+                            failure_category: None,
+                            timestamp_ms: node.shared.clock.unix_ms(),
                         });
                     }
                     backoff = RELAY_BACKOFF_MIN;
@@ -362,6 +403,7 @@ impl Node {
 
                 match reg_res {
                     Ok(mut ctrl) => {
+                        let mode = endpoint_transport_mode(&relay_addr);
                         let config_is_current = {
                             let current = node.shared.relay_config.lock().expect("relay_config");
                             if *current != cfg {
@@ -369,6 +411,8 @@ impl Node {
                             } else {
                                 let mut st = node.shared.relay_status.lock().expect("relay_status");
                                 st.connected = true;
+                                st.transport_mode = mode;
+                                st.failure_category = None;
                                 st.last_error = None;
                                 true
                             }
@@ -378,9 +422,16 @@ impl Node {
                             backoff = RELAY_BACKOFF_MIN;
                             continue;
                         }
-                        info!(%relay_addr, %device_id, "relay registered");
+                        info!(%relay_addr, %device_id, transport = mode.unwrap_or("unknown"), "relay registered");
                         node.emit(UiEvent::Status {
                             message: format!("relay_status: connected addr={relay_addr}"),
+                        });
+                        node.emit(UiEvent::RelayStatusChanged {
+                            enabled: true,
+                            connected: true,
+                            transport_mode: mode.map(str::to_string),
+                            failure_category: None,
+                            timestamp_ms: node.shared.clock.unix_ms(),
                         });
                         backoff = RELAY_BACKOFF_MIN;
 
@@ -403,6 +454,13 @@ impl Node {
                                     if was_connected {
                                         node.emit(UiEvent::Status {
                                             message: format!("relay_status: disconnected addr={relay_addr} reason=config_changed"),
+                                        });
+                                        node.emit(UiEvent::RelayStatusChanged {
+                                            enabled: true,
+                                            connected: false,
+                                            transport_mode: mode.map(str::to_string),
+                                            failure_category: None,
+                                            timestamp_ms: node.shared.clock.unix_ms(),
                                         });
                                     }
                                     break;
@@ -436,14 +494,24 @@ impl Node {
                                             });
                                         }
                                         Err(e) => {
-                                            warn!(%relay_addr, %e, "relay control closed");
+                                            let category = classify_relay_error(&e);
+                                            warn!(%relay_addr, category = category.as_str(), %e, "relay control closed");
                                             {
                                                 let mut st = node.shared.relay_status.lock().expect("relay_status");
                                                 st.connected = false;
-                                                st.last_error = Some(e.to_string());
+                                                st.transport_mode = mode;
+                                                st.failure_category = Some(category);
+                                                st.last_error = Some(format!("[{}] {e}", category.as_str()));
                                             }
                                             node.emit(UiEvent::Status {
                                                 message: format!("relay_status: disconnected addr={relay_addr} error={e}"),
+                                            });
+                                            node.emit(UiEvent::RelayStatusChanged {
+                                                enabled: true,
+                                                connected: false,
+                                                transport_mode: mode.map(str::to_string),
+                                                failure_category: Some(category.as_str().to_string()),
+                                                timestamp_ms: node.shared.clock.unix_ms(),
                                             });
                                             break;
                                         }
@@ -458,22 +526,40 @@ impl Node {
                         }
                     }
                     Err(e) => {
-                        debug!(%relay_addr, %e, "relay registration failed");
-                        let config_is_current = {
+                        let category = classify_relay_error(&e);
+                        let mode = endpoint_transport_mode(&relay_addr);
+                        debug!(%relay_addr, category = category.as_str(), %e, "relay registration failed");
+                        let next_err = format!("[{}] {e}", category.as_str());
+                        let (config_is_current, state_changed) = {
                             let current = node.shared.relay_config.lock().expect("relay_config");
                             if *current != cfg {
-                                false
+                                (false, false)
                             } else {
                                 let mut st = node.shared.relay_status.lock().expect("relay_status");
+                                let changed = st.connected
+                                    || st.transport_mode != mode
+                                    || st.failure_category != Some(category)
+                                    || st.last_error.as_deref() != Some(next_err.as_str());
                                 st.connected = false;
-                                st.last_error = Some(e.to_string());
-                                true
+                                st.transport_mode = mode;
+                                st.failure_category = Some(category);
+                                st.last_error = Some(next_err);
+                                (true, changed)
                             }
                         };
                         if config_is_current {
                             node.emit(UiEvent::Status {
                                 message: format!("relay_status: error addr={relay_addr} error={e}"),
                             });
+                            if state_changed {
+                                node.emit(UiEvent::RelayStatusChanged {
+                                    enabled: true,
+                                    connected: false,
+                                    transport_mode: mode.map(str::to_string),
+                                    failure_category: Some(category.as_str().to_string()),
+                                    timestamp_ms: node.shared.clock.unix_ms(),
+                                });
+                            }
                         } else {
                             backoff = RELAY_BACKOFF_MIN;
                             continue;
@@ -961,5 +1047,85 @@ mod tests {
         let _ = relay_task.await;
         let _ = std::fs::remove_dir_all(&dir_h);
         let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    #[tokio::test]
+    async fn channel_stream_configure_low_latency_sets_nodelay_for_relay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let tcp = c.unwrap();
+        let _server = s.unwrap();
+        tcp.set_nodelay(false).unwrap();
+        let ch = ChannelStream::Relay(RelayStream::Plain(tcp));
+        ch.configure_low_latency();
+        let ChannelStream::Relay(RelayStream::Plain(ref inner)) = ch else {
+            unreachable!();
+        };
+        assert!(inner.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn relay_runtime_status_tracks_mode_category_and_emits_settings_event() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("relay-telemetry-status");
+        node.spawn_relay();
+        let mut rx = node.shared.events.subscribe();
+
+        // Bind then close a port so relay registration fails deterministically without any token leak.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let secret = "super-secret-relay-token-xyz";
+        node.set_relay_config(tetherly_api::RelayConfigPatch {
+            enabled: Some(true),
+            addr: Some(format!("relay+tls://127.0.0.1:{}", dead_addr.port())),
+            token: Some(secret.into()),
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            let st = node.relay_runtime_status();
+            if st.failure_category.is_some() {
+                assert_eq!(st.transport_mode, Some("tls"));
+                assert!(!st.connected);
+                let v1 = node.relay_status_v1();
+                let err_msg = v1.last_error.as_deref().unwrap_or("");
+                assert!(err_msg.starts_with('['));
+                assert!(
+                    !err_msg.contains(secret),
+                    "token must never appear in last_error"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for relay failure classification"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut saw_settings_ev = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let UiEvent::RelayStatusChanged {
+                transport_mode,
+                failure_category,
+                ..
+            } = ev
+            {
+                if transport_mode.as_deref() == Some("tls") && failure_category.is_some() {
+                    saw_settings_ev = true;
+                }
+            }
+        }
+        assert!(
+            saw_settings_ev,
+            "expected RelayStatusChanged event for Topic::Settings"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -172,6 +172,121 @@ impl RelayEndpoint {
             Self::Plain { address } | Self::Tls { address, .. } => address,
         }
     }
+
+    pub fn transport_mode(&self) -> &'static str {
+        match self {
+            Self::Plain { .. } => "plain",
+            Self::Tls { .. } => "tls",
+        }
+    }
+}
+
+/// Return `"plain"` or `"tls"` for a valid relay endpoint string.
+pub fn endpoint_transport_mode(input: &str) -> Option<&'static str> {
+    RelayEndpoint::parse(input)
+        .ok()
+        .map(|ep| ep.transport_mode())
+}
+
+/// Bounded failure categories for relay client/server TLS, auth, and I/O errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayFailureCategory {
+    TlsCertificate,
+    TlsHandshake,
+    TlsTimeout,
+    AuthRejected,
+    HostOffline,
+    HostLimit,
+    PendingLimit,
+    Protocol,
+    Timeout,
+    Io,
+}
+
+impl RelayFailureCategory {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::TlsCertificate => "tls_certificate",
+            Self::TlsHandshake => "tls_handshake",
+            Self::TlsTimeout => "tls_timeout",
+            Self::AuthRejected => "auth_rejected",
+            Self::HostOffline => "host_offline",
+            Self::HostLimit => "host_limit",
+            Self::PendingLimit => "pending_limit",
+            Self::Protocol => "protocol",
+            Self::Timeout => "timeout",
+            Self::Io => "io",
+        }
+    }
+}
+
+impl std::fmt::Display for RelayFailureCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classify a [`NetError`] produced by relay operations without leaking tokens.
+pub fn classify_relay_error(err: &NetError) -> RelayFailureCategory {
+    match err {
+        NetError::Timeout => RelayFailureCategory::Timeout,
+        NetError::Io(io_err) => {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return classify_relay_error_msg(&io_err.to_string());
+            }
+            classify_relay_error_msg(&io_err.to_string())
+        }
+        other => classify_relay_error_msg(&other.to_string()),
+    }
+}
+
+/// Classify a rustls, I/O, or relay protocol error message into a bounded category.
+pub fn classify_relay_error_msg(msg: &str) -> RelayFailureCategory {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("webpki")
+        || lower.contains("self-signed")
+        || lower.contains("not valid for name")
+        || lower.contains("expired")
+    {
+        return RelayFailureCategory::TlsCertificate;
+    }
+    if lower.contains("tls") && (lower.contains("timeout") || lower.contains("timed out")) {
+        return RelayFailureCategory::TlsTimeout;
+    }
+    if lower.contains("tls") || lower.contains("rustls") || lower.contains("handshake") {
+        return RelayFailureCategory::TlsHandshake;
+    }
+    if lower.contains("bad_token")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+    {
+        return RelayFailureCategory::AuthRejected;
+    }
+    if lower.contains("host_offline") || lower.contains("host offline") {
+        return RelayFailureCategory::HostOffline;
+    }
+    if lower.contains("host_limit") {
+        return RelayFailureCategory::HostLimit;
+    }
+    if lower.contains("pending_limit") {
+        return RelayFailureCategory::PendingLimit;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return RelayFailureCategory::Timeout;
+    }
+    if lower.contains("malformed")
+        || lower.contains("line_too_long")
+        || lower.contains("unexpected")
+        || lower.contains("unknown")
+        || lower.contains("invalid")
+        || lower.contains("eof")
+        || lower.contains("unsupported endpoint scheme")
+    {
+        return RelayFailureCategory::Protocol;
+    }
+    RelayFailureCategory::Io
 }
 
 /// Build the production TLS client configuration from Mozilla's public root
@@ -446,10 +561,17 @@ impl Default for RelayServerConfig {
 #[derive(Debug, Default)]
 pub struct RelayServerStats {
     pub active_hosts: AtomicU64,
+    pub active_hosts_plain: AtomicU64,
+    pub active_hosts_tls: AtomicU64,
     pub active_tunnels: AtomicU64,
+    pub active_tunnels_plain: AtomicU64,
+    pub active_tunnels_tls: AtomicU64,
     pub total_tunnels: AtomicU64,
     pub bytes_relayed: AtomicU64,
     pub auth_rejections: AtomicU64,
+    pub tls_handshake_failures: AtomicU64,
+    pub tls_handshake_timeouts: AtomicU64,
+    pub conn_limit_drops: AtomicU64,
 }
 
 /// Host control channel connected to a relay server.
@@ -936,8 +1058,15 @@ async fn relay_accept_inner(
     .map_err(|_| NetError::Timeout)?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayTransportKind {
+    Plain,
+    Tls,
+}
+
 struct HostEntry {
     conn_id: u64,
+    transport: RelayTransportKind,
     tx: mpsc::Sender<String>,
 }
 
@@ -1057,6 +1186,10 @@ pub async fn run_relay_server_with_tls(
                         let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
                             // Drop excess plaintext connections promptly instead of
                             // queueing unbounded rejection tasks or stalling the accept loop.
+                            state
+                                .stats
+                                .conn_limit_drops
+                                .fetch_add(1, Ordering::Relaxed);
                             drop(stream);
                             continue;
                         };
@@ -1064,7 +1197,15 @@ pub async fn run_relay_server_with_tls(
                         let state = state.clone();
                         let stop = shutdown.clone();
                         tasks.spawn(async move {
-                            handle_client(Box::new(stream), peer_addr, state, stop, permit).await;
+                            handle_client(
+                                Box::new(stream),
+                                peer_addr,
+                                RelayTransportKind::Plain,
+                                state,
+                                stop,
+                                permit,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -1085,6 +1226,10 @@ pub async fn run_relay_server_with_tls(
                             // A TLS client cannot receive a TRLY1 error until
                             // the handshake completes; closing here preserves
                             // the same connection admission limit.
+                            state
+                                .stats
+                                .conn_limit_drops
+                                .fetch_add(1, Ordering::Relaxed);
                             drop(stream);
                             continue;
                         };
@@ -1104,9 +1249,42 @@ pub async fn run_relay_server_with_tls(
                             .await
                             {
                                 Ok(Ok(stream)) => stream,
-                                Ok(Err(_)) | Err(_) => return,
+                                Ok(Err(e)) => {
+                                    let category = classify_relay_error_msg(&e.to_string());
+                                    state
+                                        .stats
+                                        .tls_handshake_failures
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        %peer_addr,
+                                        category = category.as_str(),
+                                        error = %e,
+                                        "relay TLS handshake failed"
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    state
+                                        .stats
+                                        .tls_handshake_timeouts
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!(
+                                        %peer_addr,
+                                        category = RelayFailureCategory::TlsTimeout.as_str(),
+                                        "relay TLS handshake timed out"
+                                    );
+                                    return;
+                                }
                             };
-                            handle_client(Box::new(tls), peer_addr, state, stop, permit).await;
+                            handle_client(
+                                Box::new(tls),
+                                peer_addr,
+                                RelayTransportKind::Tls,
+                                state,
+                                stop,
+                                permit,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -1152,6 +1330,7 @@ async fn send_err(stream: &mut RelayIo, reason: &str) {
 async fn handle_client(
     mut stream: RelayIo,
     peer_addr: SocketAddr,
+    transport: RelayTransportKind,
     state: Arc<RelayState>,
     mut shutdown: watch::Receiver<bool>,
     permit: OwnedSemaphorePermit,
@@ -1187,7 +1366,8 @@ async fn handle_client(
                 return;
             }
             let _permit = permit;
-            handle_host_register(stream, (*device_id).to_string(), state, shutdown).await;
+            handle_host_register(stream, (*device_id).to_string(), transport, state, shutdown)
+                .await;
         }
         ["TRLY1", "DIAL", target_device_id, channel_str, token_or_dash] => {
             let Some(channel) = RelayChannel::parse(channel_str) else {
@@ -1207,6 +1387,7 @@ async fn handle_client(
             handle_dial(
                 stream,
                 peer_addr,
+                transport,
                 (*target_device_id).to_string(),
                 channel,
                 state,
@@ -1243,9 +1424,24 @@ async fn handle_client(
     }
 }
 
+fn update_host_stats(stats: &RelayServerStats, hosts: &HashMap<String, HostEntry>) {
+    let mut plain = 0u64;
+    let mut tls = 0u64;
+    for entry in hosts.values() {
+        match entry.transport {
+            RelayTransportKind::Plain => plain += 1,
+            RelayTransportKind::Tls => tls += 1,
+        }
+    }
+    stats.active_hosts.store(plain + tls, Ordering::Relaxed);
+    stats.active_hosts_plain.store(plain, Ordering::Relaxed);
+    stats.active_hosts_tls.store(tls, Ordering::Relaxed);
+}
+
 async fn handle_host_register(
     mut stream: RelayIo,
     device_id: String,
+    transport: RelayTransportKind,
     state: Arc<RelayState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1256,11 +1452,15 @@ async fn handle_host_register(
         if !hosts.contains_key(&device_id) && hosts.len() >= state.cfg.max_hosts {
             true
         } else {
-            hosts.insert(device_id.clone(), HostEntry { conn_id, tx });
-            state
-                .stats
-                .active_hosts
-                .store(hosts.len() as u64, Ordering::Relaxed);
+            hosts.insert(
+                device_id.clone(),
+                HostEntry {
+                    conn_id,
+                    transport,
+                    tx,
+                },
+            );
+            update_host_stats(&state.stats, &hosts);
             false
         }
     };
@@ -1345,16 +1545,14 @@ fn remove_host_if_current(state: &RelayState, device_id: &str, conn_id: u64) {
     let mut hosts = state.hosts.lock().expect("relay hosts");
     if hosts.get(device_id).is_some_and(|h| h.conn_id == conn_id) {
         hosts.remove(device_id);
-        state
-            .stats
-            .active_hosts
-            .store(hosts.len() as u64, Ordering::Relaxed);
+        update_host_stats(&state.stats, &hosts);
     }
 }
 
 async fn handle_dial(
     mut client_stream: RelayIo,
     peer_addr: SocketAddr,
+    transport: RelayTransportKind,
     target_device_id: String,
     channel: RelayChannel,
     state: Arc<RelayState>,
@@ -1440,16 +1638,37 @@ async fn handle_dial(
         return;
     }
 
-    bridge_streams(client_stream, host_stream, peer_addr, &state, shutdown).await;
+    bridge_streams(
+        client_stream,
+        host_stream,
+        peer_addr,
+        transport,
+        &state,
+        shutdown,
+    )
+    .await;
 }
 
 struct TunnelGuard {
     stats: Arc<RelayServerStats>,
+    transport: RelayTransportKind,
 }
 
 impl Drop for TunnelGuard {
     fn drop(&mut self) {
         self.stats.active_tunnels.fetch_sub(1, Ordering::Relaxed);
+        match self.transport {
+            RelayTransportKind::Plain => {
+                self.stats
+                    .active_tunnels_plain
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+            RelayTransportKind::Tls => {
+                self.stats
+                    .active_tunnels_tls
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1512,13 +1731,29 @@ async fn bridge_streams(
     client_stream: RelayIo,
     host_stream: RelayIo,
     peer_addr: SocketAddr,
+    transport: RelayTransportKind,
     state: &RelayState,
     mut shutdown: watch::Receiver<bool>,
 ) {
     state.stats.total_tunnels.fetch_add(1, Ordering::Relaxed);
     state.stats.active_tunnels.fetch_add(1, Ordering::Relaxed);
+    match transport {
+        RelayTransportKind::Plain => {
+            state
+                .stats
+                .active_tunnels_plain
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        RelayTransportKind::Tls => {
+            state
+                .stats
+                .active_tunnels_tls
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let _tunnel_guard = TunnelGuard {
         stats: state.stats.clone(),
+        transport,
     };
 
     let start = tokio::time::Instant::now();
@@ -2552,6 +2787,7 @@ mod tests {
                 Box::new(FailingReadStream),
                 Box::new(host_bridge_end),
                 bridge_addr,
+                RelayTransportKind::Plain,
                 &state,
                 rx,
             ),
@@ -2612,5 +2848,194 @@ mod tests {
         assert!(inner_tls.get_ref().0.nodelay().unwrap());
 
         let _server_tls = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_split_plain_and_tls_and_track_handshake_and_limit_drops() {
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let (server_cfg, root_cert) = tls_test_server();
+        let client_tls_cfg = tls_test_client(root_cert);
+
+        let (tx, rx) = watch::channel(false);
+        let stats = Arc::new(RelayServerStats::default());
+        let cfg = RelayServerConfig {
+            max_connections: 3,
+            ..Default::default()
+        };
+        let stats_srv = stats.clone();
+        let srv = tokio::spawn(async move {
+            let _ = run_relay_server_with_tls(
+                plain_listener,
+                Some((tls_listener, server_cfg)),
+                cfg,
+                rx,
+                stats_srv,
+            )
+            .await;
+        });
+
+        // 1. Plain host + plain tunnel updates plain counters without touching TLS counters.
+        let mut plain_host = relay_register(
+            &plain_addr.to_string(),
+            "tdev_plain_h",
+            None,
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active_hosts_plain.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active_hosts_tls.load(Ordering::Relaxed), 0);
+
+        let p_addr = plain_addr.to_string();
+        let p_dial = tokio::spawn(async move {
+            relay_dial(
+                &p_addr,
+                "tdev_plain_h",
+                RelayChannel::Control,
+                None,
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        });
+        let (rdv_p, _) = plain_host.next_incoming().await.unwrap();
+        let p_h = relay_accept(
+            &plain_addr.to_string(),
+            &rdv_p,
+            None,
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let (p_c, _) = p_dial.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_tunnels_plain.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active_tunnels_tls.load(Ordering::Relaxed), 0);
+
+        // With 3 permits occupied (plain_host + p_h + p_c), a 4th connection triggers conn_limit_drops.
+        let _excess = TcpStream::connect(plain_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(stats.conn_limit_drops.load(Ordering::Relaxed) >= 1);
+
+        drop(p_h);
+        drop(p_c);
+        drop(plain_host);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(stats.active_hosts_plain.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.active_tunnels_plain.load(Ordering::Relaxed), 0);
+
+        // 2. Non-TLS garbage on TLS port triggers tls_handshake_failures.
+        let mut garbage = TcpStream::connect(tls_addr).await.unwrap();
+        garbage.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        drop(garbage);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(stats.tls_handshake_failures.load(Ordering::Relaxed), 1);
+
+        // 3. Valid TLS host + TLS tunnel tracks active_hosts_tls & active_tunnels_tls.
+        let tls_endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+        let mut tls_host = relay_register_with_tls_config(
+            &tls_endpoint,
+            "tdev_tls_h",
+            None,
+            RELAY_HANDSHAKE_TIMEOUT,
+            client_tls_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_hosts_tls.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active_hosts_plain.load(Ordering::Relaxed), 0);
+
+        let ep_dial = tls_endpoint.clone();
+        let cfg_dial = client_tls_cfg.clone();
+        let t_dial = tokio::spawn(async move {
+            relay_dial_with_tls_config(
+                &ep_dial,
+                "tdev_tls_h",
+                RelayChannel::Screen,
+                None,
+                RELAY_HANDSHAKE_TIMEOUT,
+                cfg_dial,
+            )
+            .await
+        });
+        let (rdv_t, _) = tls_host.next_incoming().await.unwrap();
+        let t_h = relay_accept_with_tls_config(
+            &tls_endpoint,
+            &rdv_t,
+            None,
+            RELAY_HANDSHAKE_TIMEOUT,
+            client_tls_cfg,
+        )
+        .await
+        .unwrap();
+        let (t_c, _) = t_dial.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_tunnels_tls.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.active_tunnels_plain.load(Ordering::Relaxed), 0);
+
+        drop(t_h);
+        drop(t_c);
+        drop(tls_host);
+        let _ = tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn relay_failure_category_classifier_covers_tls_auth_limits_and_timeout() {
+        assert_eq!(
+            classify_relay_error(&NetError::Timeout),
+            RelayFailureCategory::Timeout
+        );
+        assert_eq!(
+            classify_relay_error_msg(
+                "relay TLS handshake failed: invalid peer certificate: UnknownIssuer"
+            ),
+            RelayFailureCategory::TlsCertificate
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay TLS handshake timed out"),
+            RelayFailureCategory::TlsTimeout
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay TLS handshake failed: unexpected EOF"),
+            RelayFailureCategory::TlsHandshake
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay error: bad_token"),
+            RelayFailureCategory::AuthRejected
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay error: host_offline"),
+            RelayFailureCategory::HostOffline
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay error: host_limit"),
+            RelayFailureCategory::HostLimit
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay error: pending_limit"),
+            RelayFailureCategory::PendingLimit
+        );
+        assert_eq!(
+            classify_relay_error_msg("relay: malformed server control line"),
+            RelayFailureCategory::Protocol
+        );
+        assert_eq!(
+            endpoint_transport_mode("relay+tls://relay.example.test:45722"),
+            Some("tls")
+        );
+        assert_eq!(
+            endpoint_transport_mode("relay.example.test:45721"),
+            Some("plain")
+        );
+        assert_eq!(
+            endpoint_transport_mode("tls://relay.example.test:45722"),
+            None
+        );
     }
 }
