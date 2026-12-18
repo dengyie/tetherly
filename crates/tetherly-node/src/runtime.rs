@@ -544,6 +544,8 @@ pub(crate) struct PendingReverseMirror {
     pub input_attached: bool,
 }
 
+type ReversePinnedTouch = (std::time::Instant, i32, i32, i32, i32);
+
 struct Shared {
     identity: Identity,
     cfg: NodeConfig,
@@ -561,6 +563,10 @@ struct Shared {
     /// stale task exiting late (e.g. after a takeover rebuilt the channel)
     /// must not kill the new channel.
     input_out: Mutex<Option<(u64, mpsc::Sender<InnerFrame>)>>,
+    /// Channel generation evicted by `PeerDown` so `server_pump` can distinguish
+    /// a `PeerDown` eviction (which must enter the 2.5s grace window) from channel
+    /// replacement (`attach_input_server` superseding an older pump).
+    input_peer_down_evicted_gen: Mutex<Option<u64>>,
     /// Peer IP address owning the live `input_out` socket, so `open_input`
     /// detects overlay->LAN IP promotions and migrates the 45719 channel.
     input_out_ip: Mutex<Option<std::net::IpAddr>>,
@@ -1148,10 +1154,15 @@ struct Shared {
     input_crossing_modifier: AtomicU8,
     topology_policy_enabled: AtomicBool,
     active_input_tunnel: Mutex<Option<ActiveInputTunnelSession>>,
-    input_manual_locked: AtomicBool,
+    /// Single atomic manual-lock state: `0` = unlocked, `u64::MAX` = indefinite
+    /// manual lock, `1..u64::MAX` = timed manual lock expiration (`unix_ms`).
+    input_manual_lock_state: AtomicU64,
     input_fullscreen_locked: AtomicBool,
-    input_lock_expires_ms: AtomicU64,
     last_fullscreen_toast_ms: AtomicU64,
+    /// Persistent fractional wheel remainder `(dx_rem, dy_rem)` for physical roaming.
+    input_wheel_rem: Mutex<(f64, f64)>,
+    /// Persistent fractional wheel remainder `(dx_rem, dy_rem)` for non-embedded remote sessions.
+    rd_wheel_rem: Mutex<(f64, f64)>,
     hotkeys_config: Mutex<crate::store::HotkeysConfig>,
     hotkey_peer_slots: Mutex<Vec<String>>,
     /// ADR-138 remote desktop session — single slot. In-memory only: a crash
@@ -1254,16 +1265,8 @@ struct Shared {
     /// a push counts as sustained only while touch events keep arriving).
     reverse_arm_since: Mutex<Option<std::time::Instant>>,
     reverse_last_tick: Mutex<Option<std::time::Instant>>,
-    /// Pinned dwell heartbeat (v0.2.25): the instant the LAST dwell-opening
-    /// physical event arrived, plus the pinned position it reported. Windows
-    /// LL hooks fire only when the cursor MOVES — with the entry placement
-    /// parked ON the shared edge, a continued push into the clamp produces
-    /// NO further WM_MOUSEMOVE, so the gap-continuity dwell starves on its
-    /// first tick (production 2026-11-12 09:34: each push logged exactly one
-    /// "requiring long dwell" line and nothing else). The heartbeat task
-    /// feeds the dwell state machine from this anchor while the hand holds
-    /// the push, until the cursor actually moves off the clamp band.
-    reverse_pinned_touch: Mutex<Option<(std::time::Instant, i32, i32)>>,
+    /// Pinned dwell heartbeat (v0.2.25): `(touched_at, x, y, width, height)`.
+    reverse_pinned_touch: Mutex<Option<ReversePinnedTouch>>,
     /// Zone-entered gate (v0.2.27): set once a physical event places the
     /// cursor OUTSIDE the reverse-trigger zone during the current Target
     /// session. The entry placement parks the incoming cursor ON the shared

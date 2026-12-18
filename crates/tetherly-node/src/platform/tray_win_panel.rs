@@ -67,11 +67,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsWindowVisible,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG,
-    SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsChild,
+    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::windows_tray::{to_wide, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W, TRAY_ICON_ID};
@@ -138,7 +139,7 @@ const WATCHDOG_MS: u32 = 10_000;
 /// Click-away backstop for the case where the panel never got foreground
 /// rights (then `WM_ACTIVATE` never fires).
 const CLICKAWAY_TIMER_ID: usize = 0xC0FF_EE11;
-const CLICKAWAY_POLL_MS: u32 = 150;
+const CLICKAWAY_POLL_MS: u32 = 35;
 
 /// Installed on every document before the SPA runs: `traybridge.ts` probes
 /// `globalThis.tetherlyTray` and posts its JSON actions through it. Kept as
@@ -609,9 +610,12 @@ pub fn run_tray_panel_process(
         PANEL.with(|slot| slot.borrow_mut().take());
         return EXIT_WEBVIEW_UNAVAILABLE;
     }
-    place(hwnd, PANEL_H);
+    place(hwnd, PANEL_H, true);
     unsafe {
         SetForegroundWindow(hwnd);
+        for vk in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON] {
+            let _ = GetAsyncKeyState(vk as i32);
+        }
         SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_MS, None);
         SetTimer(hwnd, CLICKAWAY_TIMER_ID, CLICKAWAY_POLL_MS, None);
     }
@@ -966,7 +970,7 @@ fn resize_panel(height: f64) {
         (unsafe { IsWindowVisible(p.hwnd) } != 0).then_some(p.hwnd as usize)
     });
     if let Some(hwnd) = target {
-        place(hwnd as HWND, height);
+        place(hwnd as HWND, height, false);
     }
 }
 
@@ -992,7 +996,7 @@ fn fit_webview(hwnd: HWND) {
 
 /// Size the panel for the window's DPI and anchor it next to the tray icon
 /// on the taskbar's free side, clamped to the monitor work area.
-fn place(hwnd: HWND, height: f64) {
+fn place(hwnd: HWND, height: f64, activate: bool) {
     let (tray_hwnd, hint) = PANEL.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -1006,8 +1010,13 @@ fn place(hwnd: HWND, height: f64) {
     let gap = (PANEL_GAP * scale).round() as i32;
     let anchor = icon_anchor(tray_hwnd as HWND, Some(hint));
     let (x, y) = anchored_origin(anchor, w, h, gap);
+    let (insert_after, flags) = if activate {
+        (HWND_TOPMOST, SWP_SHOWWINDOW)
+    } else {
+        (std::ptr::null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+    };
     unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, insert_after, x, y, w, h, flags);
     }
 }
 
@@ -1096,7 +1105,7 @@ fn fail(ui_port: u16, reason: &str) {
 /// pressed outside the panel does.
 fn poll_click_away(hwnd: HWND) {
     let fg = unsafe { GetForegroundWindow() };
-    if fg == hwnd {
+    if fg == hwnd || (!fg.is_null() && unsafe { IsChild(hwnd, fg) } != 0) {
         PANEL.with(|slot| {
             if let Some(p) = slot.borrow_mut().as_mut() {
                 p.had_foreground = true;
@@ -1116,7 +1125,7 @@ fn poll_click_away(hwnd: HWND) {
     }
     let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .iter()
-        .any(|vk| (unsafe { GetAsyncKeyState(*vk as i32) } as u16) & 0x8000 != 0);
+        .any(|vk| (unsafe { GetAsyncKeyState(*vk as i32) } as u16) & 0x8001 != 0);
     if !pressed {
         return;
     }
@@ -1155,7 +1164,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 let height = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.height));
                 if let Some(height) = height {
                     if IsWindowVisible(hwnd) != 0 {
-                        place(hwnd, height);
+                        place(hwnd, height, false);
                     }
                 }
                 0

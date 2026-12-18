@@ -989,22 +989,6 @@ impl Node {
         }
     }
 
-    /// Scale and clamp remote session wheel deltas using `InputTunnelPolicy::wheel_speed`.
-    pub(crate) fn scale_remote_wheel(dx: i16, dy: i16, speed: f64) -> (i16, i16) {
-        let dx = dx.clamp(-20, 20);
-        let dy = dy.clamp(-20, 20);
-        if (speed - 1.0).abs() > 0.001 && speed > 0.0 {
-            let sx = ((dx as f64) * speed).round().clamp(-120.0, 120.0) as i16;
-            let sy = ((dy as f64) * speed).round().clamp(-120.0, 120.0) as i16;
-            (
-                if dx != 0 && sx == 0 { dx.signum() } else { sx },
-                if dy != 0 && sy == 0 { dy.signum() } else { sy },
-            )
-        } else {
-            (dx, dy)
-        }
-    }
-
     /// Best-effort peer platform string for a device id string (from live peers
     /// or persisted peer_platforms).
     pub(crate) fn peer_platform_by_str(&self, peer_id: &str) -> Option<String> {
@@ -1114,6 +1098,7 @@ impl Node {
                 } else {
                     let wire_events = {
                         let mut engine = self.shared.input_engine.lock().expect("engine");
+                        *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
                         engine.refresh_remote_session();
                         engine.drain()
                     };
@@ -1244,10 +1229,19 @@ impl Node {
                             out.push(tetherly_core::InputEvent::button(seq, *mask, *down));
                         }
                         tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
-                            let (sdx, sdy) = Self::scale_remote_wheel(*dx, *dy, wheel_speed);
-                            let seq = engine.next_seq();
-                            engine.note_seq(seq);
-                            out.push(tetherly_core::InputEvent::wheel(seq, sdx, sdy));
+                            let (sdx, sdy) = {
+                                let mut rem =
+                                    self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem");
+                                (
+                                    Self::scale_remote_wheel_with_rem(*dx, wheel_speed, &mut rem.0),
+                                    Self::scale_remote_wheel_with_rem(*dy, wheel_speed, &mut rem.1),
+                                )
+                            };
+                            if sdx != 0 || sdy != 0 {
+                                let seq = engine.next_seq();
+                                engine.note_seq(seq);
+                                out.push(tetherly_core::InputEvent::wheel(seq, sdx, sdy));
+                            }
                         }
                         tetherly_api::RemoteInputItem::Key { code, down, mods } => {
                             let remapped = keymap.remap_vk(*code);
@@ -1273,6 +1267,7 @@ impl Node {
                             }
                         }
                         tetherly_api::RemoteInputItem::ReleaseAll => {
+                            *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
                             engine.refresh_remote_session();
                             out.extend(engine.drain());
                         }

@@ -59,6 +59,11 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn is_secure_event_input_enabled() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGSessionCopyCurrentDictionary() -> *const std::ffi::c_void;
@@ -522,6 +527,8 @@ pub fn start_dock_swipe_tap(
                 CGEvent::tap_enable(&port, ctx_ref.armed.load(Ordering::SeqCst));
                 let _ = ready_tx.send(Ok(()));
                 CFRunLoop::run();
+                super::hooks_win::clear_mac_tap_slot(&dock_tap_port);
+                super::hooks_win::clear_mac_tap_slot(&ctx_ref.tap_port);
             } else {
                 let _ = ready_tx.send(Err("CFRunLoopGetCurrent returned null".into()));
             }
@@ -544,6 +551,9 @@ static MAC_MOD_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 #[cfg(target_os = "macos")]
 static SWALLOWED_LOCAL_HOTKEY_MAC_KEYS: [std::sync::atomic::AtomicBool; 256] =
     [const { std::sync::atomic::AtomicBool::new(false) }; 256];
+
+#[cfg(target_os = "macos")]
+static SWALLOWED_MAC_BUTTONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(target_os = "macos")]
 pub fn is_crossing_modifier_held(modifier: crate::store::CrossingModifier) -> bool {
@@ -648,18 +658,25 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
         let user_data =
             CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
         if user_data == TETHERLY_INJECTED_MAGIC {
+            if matches!(
+                event_type,
+                CGEventType::MouseMoved
+                    | CGEventType::LeftMouseDragged
+                    | CGEventType::RightMouseDragged
+                    | CGEventType::OtherMouseDragged
+            ) {
+                let loc = CGEvent::location(Some(cg_event));
+                super::keymap_display::bump_cursor_baseline_epoch();
+                hook_move_state::anchor(loc.x.floor() as i32, loc.y.floor() as i32);
+            }
             return event.as_ptr();
         }
 
-        // v0.2.34: any physical pointer event reveals the idle hide applied
-        // when the controller left this screen.
+        // v0.2.34: any physical button-down or scroll reveals the idle hide applied
+        // when the controller left this screen (move/drag reveals after warp-echo filtering).
         if matches!(
             event_type,
-            CGEventType::MouseMoved
-                | CGEventType::LeftMouseDragged
-                | CGEventType::RightMouseDragged
-                | CGEventType::OtherMouseDragged
-                | CGEventType::LeftMouseDown
+            CGEventType::LeftMouseDown
                 | CGEventType::RightMouseDown
                 | CGEventType::OtherMouseDown
                 | CGEventType::ScrollWheel
@@ -673,7 +690,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
             | CGEventType::RightMouseDragged
             | CGEventType::OtherMouseDragged => {
                 let loc = CGEvent::location(Some(cg_event));
-                let (x, y) = (loc.x as i32, loc.y as i32);
+                let (x, y) = (loc.x.floor() as i32, loc.y.floor() as i32);
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
                 if hook_move_state::take_warp_echo_reset_baseline(x, y) {
                     // Echo of our own programmatic warp: swallow it without
@@ -685,6 +702,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                         event.as_ptr()
                     };
                 }
+                reveal_idle_hidden_cursor();
                 // §231: deltas from consecutive POSITIONS (Windows parity).
                 // CGEvent HID deltas span a warp teleport, which forced the
                 // old echo-count/settle-zeroing scheme that ate real motion
@@ -698,9 +716,10 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 let hdy =
                     CGEvent::integer_value_field(Some(cg_event), CGEventField::MouseEventDeltaY)
                         as i32;
+                let (vx, vy, vw, vh) = super::keymap_display::cached_virtual_desktop_bounds();
                 let (screen_w, screen_h) = cached_screen_size();
-                let mut dx = clamped_axis_delta(x, pdx, hdx, screen_w);
-                let mut dy = clamped_axis_delta(y, pdy, hdy, screen_h);
+                let mut dx = clamped_axis_delta(x - vx, pdx, hdx, vw);
+                let mut dy = clamped_axis_delta(y - vy, pdy, hdy, vh);
                 // v0.2.26: Deskflow bogus-motion filter. A pre-warp event
                 // consumed after the anchor spans the teleport (hundreds of
                 // px); a real hand cannot cover center-to-edge in one event.
@@ -728,6 +747,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     });
                 }
                 if armed {
+                    SWALLOWED_MAC_BUTTONS.fetch_or(tetherly_core::BTN_LEFT, Ordering::SeqCst);
                     std::ptr::null_mut()
                 } else {
                     event.as_ptr()
@@ -735,21 +755,30 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
             }
             CGEventType::LeftMouseUp => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
-                if tap_reports_button(tetherly_core::BTN_LEFT, armed) {
+                let was_swallowed = (SWALLOWED_MAC_BUTTONS
+                    .fetch_and(!tetherly_core::BTN_LEFT, Ordering::SeqCst)
+                    & tetherly_core::BTN_LEFT)
+                    != 0;
+                if was_swallowed {
                     let _ = ctx.tx.send(RawInput::Button {
                         mask: tetherly_core::BTN_LEFT,
                         down: false,
                     });
-                }
-                if armed {
                     std::ptr::null_mut()
                 } else {
+                    if tap_reports_button(tetherly_core::BTN_LEFT, armed) {
+                        let _ = ctx.tx.send(RawInput::Button {
+                            mask: tetherly_core::BTN_LEFT,
+                            down: false,
+                        });
+                    }
                     event.as_ptr()
                 }
             }
             CGEventType::RightMouseDown => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
                 if armed {
+                    SWALLOWED_MAC_BUTTONS.fetch_or(tetherly_core::BTN_RIGHT, Ordering::SeqCst);
                     let _ = ctx.tx.send(RawInput::Button {
                         mask: tetherly_core::BTN_RIGHT,
                         down: true,
@@ -760,8 +789,11 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 }
             }
             CGEventType::RightMouseUp => {
-                let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
-                if armed {
+                let was_swallowed = (SWALLOWED_MAC_BUTTONS
+                    .fetch_and(!tetherly_core::BTN_RIGHT, Ordering::SeqCst)
+                    & tetherly_core::BTN_RIGHT)
+                    != 0;
+                if was_swallowed {
                     let _ = ctx.tx.send(RawInput::Button {
                         mask: tetherly_core::BTN_RIGHT,
                         down: false,
@@ -771,7 +803,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     event.as_ptr()
                 }
             }
-            CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+            CGEventType::OtherMouseDown => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
                 if armed {
                     let btn_num = CGEvent::integer_value_field(
@@ -779,14 +811,33 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                         CGEventField::MouseEventButtonNumber,
                     );
                     if let Some(mask) = mac_other_mouse_button_mask(btn_num) {
-                        let down = event_type == CGEventType::OtherMouseDown;
-                        let _ = ctx.tx.send(RawInput::Button { mask, down });
+                        SWALLOWED_MAC_BUTTONS.fetch_or(mask, Ordering::SeqCst);
+                        let _ = ctx.tx.send(RawInput::Button { mask, down: true });
+                        return std::ptr::null_mut();
+                    }
+                }
+                event.as_ptr()
+            }
+            CGEventType::OtherMouseUp => {
+                let btn_num = CGEvent::integer_value_field(
+                    Some(cg_event),
+                    CGEventField::MouseEventButtonNumber,
+                );
+                if let Some(mask) = mac_other_mouse_button_mask(btn_num) {
+                    let was_swallowed =
+                        (SWALLOWED_MAC_BUTTONS.fetch_and(!mask, Ordering::SeqCst) & mask) != 0;
+                    if was_swallowed {
+                        let _ = ctx.tx.send(RawInput::Button { mask, down: false });
                         return std::ptr::null_mut();
                     }
                 }
                 event.as_ptr()
             }
             CGEventType::ScrollWheel => {
+                thread_local! {
+                    static MAC_SCROLL_REM_X: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
+                    static MAC_SCROLL_REM_Y: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
+                }
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
                 if armed {
                     let mut dy = CGEvent::integer_value_field(
@@ -797,33 +848,38 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                         Some(cg_event),
                         CGEventField::ScrollWheelEventDeltaAxis2,
                     ) as i16;
-                    if dy == 0 && dx == 0 {
+                    if dy == 0 {
                         let pty = CGEvent::integer_value_field(
                             Some(cg_event),
                             CGEventField::ScrollWheelEventPointDeltaAxis1,
                         ) as i16;
-                        let ptx = CGEvent::integer_value_field(
-                            Some(cg_event),
-                            CGEventField::ScrollWheelEventPointDeltaAxis2,
-                        ) as i16;
-                        thread_local! {
-                            static MAC_SCROLL_REM_X: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
-                            static MAC_SCROLL_REM_Y: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
-                        }
                         if pty != 0 {
                             dy = MAC_SCROLL_REM_Y
                                 .with(|r| mac_scroll_accumulate(&mut r.borrow_mut(), pty));
                         }
+                    } else {
+                        MAC_SCROLL_REM_Y.with(|r| *r.borrow_mut() = 0);
+                    }
+                    if dx == 0 {
+                        let ptx = CGEvent::integer_value_field(
+                            Some(cg_event),
+                            CGEventField::ScrollWheelEventPointDeltaAxis2,
+                        ) as i16;
                         if ptx != 0 {
                             dx = MAC_SCROLL_REM_X
                                 .with(|r| mac_scroll_accumulate(&mut r.borrow_mut(), ptx));
                         }
+                    } else {
+                        MAC_SCROLL_REM_X.with(|r| *r.borrow_mut() = 0);
                     }
+                    dx = dx.saturating_neg();
                     if dy != 0 || dx != 0 {
                         let _ = ctx.tx.send(RawInput::Wheel { dx, dy });
                     }
                     std::ptr::null_mut()
                 } else {
+                    MAC_SCROLL_REM_X.with(|r| *r.borrow_mut() = 0);
+                    MAC_SCROLL_REM_Y.with(|r| *r.borrow_mut() = 0);
                     event.as_ptr()
                 }
             }
@@ -865,7 +921,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                         SWALLOWED_MAC_KEYS[vk as usize]
                                             .store(true, Ordering::SeqCst);
                                     }
-                                    ctx.keyboard_armed.store(false, Ordering::SeqCst);
+                                    let _ = ctx.tx.send(RawInput::EmergencyEscape);
                                     if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
                                         for mac_key in pressed.drain() {
                                             if let Some(m_vk) = mac_keycode_to_win_vk(mac_key) {
@@ -877,8 +933,6 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                         }
                                     }
                                     drain_swallowed_mac_keys(&ctx.tx);
-                                    set_mouse_cursor_associated(true);
-                                    let _ = ctx.tx.send(RawInput::EmergencyEscape);
                                     return std::ptr::null_mut();
                                 }
                             } else {
@@ -921,7 +975,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
 
                     if is_cmd_esc || is_triple_tap {
                         ESC_TAP_COUNT.store(0, Ordering::SeqCst);
-                        ctx.keyboard_armed.store(false, Ordering::SeqCst);
+                        let _ = ctx.tx.send(RawInput::EmergencyEscape);
                         if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
                             for mac_key in pressed.drain() {
                                 if let Some(vk) = mac_keycode_to_win_vk(mac_key) {
@@ -933,8 +987,6 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                             }
                         }
                         drain_swallowed_mac_keys(&ctx.tx);
-                        set_mouse_cursor_associated(true);
-                        let _ = ctx.tx.send(RawInput::EmergencyEscape);
                         return std::ptr::null_mut();
                     }
                 }
@@ -1211,6 +1263,10 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 }
                 let _ = ready_tx.send(Ok(()));
                 CFRunLoop::run();
+                super::hooks_win::clear_mac_tap_slot(&ctx.tap_port);
+                if let Ok(mut guard) = ctx._retained_port.lock() {
+                    *guard = None;
+                }
             } else {
                 let _ = ready_tx.send(Err("CFRunLoopGetCurrent returned null".into()));
             }

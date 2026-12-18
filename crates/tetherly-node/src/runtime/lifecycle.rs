@@ -304,6 +304,7 @@ impl Node {
             events,
             sessions: AsyncMutex::new(HashMap::new()),
             input_out: Mutex::new(None),
+            input_peer_down_evicted_gen: Mutex::new(None),
             input_out_ip: Mutex::new(None),
             input_out_peer: Mutex::new(None),
             preferred_roam_target: Mutex::new(None),
@@ -775,10 +776,11 @@ impl Node {
             input_policy: Mutex::new(initial_input_policy),
             input_policy_version: AtomicU64::new(0),
             active_input_tunnel: Mutex::new(None),
-            input_manual_locked: AtomicBool::new(false),
+            input_manual_lock_state: AtomicU64::new(0),
             input_fullscreen_locked: AtomicBool::new(false),
-            input_lock_expires_ms: AtomicU64::new(0),
             last_fullscreen_toast_ms: AtomicU64::new(0),
+            input_wheel_rem: Mutex::new((0.0, 0.0)),
+            rd_wheel_rem: Mutex::new((0.0, 0.0)),
             hotkeys_config: Mutex::new(initial_hotkeys_config),
             hotkey_peer_slots: Mutex::new(Vec::new()),
             remote_session: Mutex::new(None),
@@ -1845,6 +1847,31 @@ impl Node {
                         .expect("ping_waiters")
                         .remove(&peer_id);
                     node.abort_input_client_for_peer(&peer_id);
+                    // Evict any outbound 45719 channel bound to the downed peer
+                    // so `server_pump` wakes into its 2.5s reconnect grace window
+                    // instead of hanging on a half-open TCP socket.
+                    let evicted_tx = {
+                        let mut out = node.shared.input_out.lock().expect("input_out");
+                        let mut evicted = node
+                            .shared
+                            .input_peer_down_evicted_gen
+                            .lock()
+                            .expect("input_peer_down_evicted_gen");
+                        let mut out_ip = node.shared.input_out_ip.lock().expect("input_out_ip");
+                        let mut out_peer =
+                            node.shared.input_out_peer.lock().expect("input_out_peer");
+                        if out_peer.as_ref() == Some(&peer_id) {
+                            *out_ip = None;
+                            *out_peer = None;
+                            out.take().map(|(gen, tx)| {
+                                *evicted = Some(gen);
+                                tx
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    drop(evicted_tx);
                     let target_held_tunnel = node
                         .shared
                         .active_input_tunnel

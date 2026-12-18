@@ -391,7 +391,7 @@ unsafe extern "system" fn tray_hwnd_subclass_proc(
     uidsubclass: usize,
     _dwrefdata: usize,
 ) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_APP_SHOW_TRAY_MENU => {
             if TRAY_MENU_OPEN.swap(true, Ordering::SeqCst) {
                 unsafe {
@@ -439,7 +439,8 @@ unsafe extern "system" fn tray_hwnd_subclass_proc(
             DefSubclassProc(hwnd, msg, wparam, lparam)
         },
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) })
 }
 
 /// Idempotently install the Win32 subclass on `tray_hwnd` so right-click

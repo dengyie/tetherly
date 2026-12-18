@@ -845,9 +845,14 @@ mod tests {
             assert_eq!(session.entry_y, Some(1079), "entry must clamp to display");
         }
         let (sw, sh) = crate::platform::screen_size();
-        let (exp_x, exp_y) = (
+        let (vx, vy, vw, vh) = crate::platform::cached_virtual_desktop_bounds();
+        let (px, py) = (
             960.clamp(0, sw.saturating_sub(1)),
             1079.clamp(0, sh.saturating_sub(1)),
+        );
+        let (exp_x, exp_y) = (
+            Node::px_to_screen_units(px - vx, vw.max(1) as u32),
+            Node::px_to_screen_units(py - vy, vh.max(1) as u32),
         );
         assert_eq!(
             node.shared.input_sink.lock().unwrap().cursor,
@@ -5284,6 +5289,584 @@ mod multi_peer_coexistence_tests {
         assert!(!resumed.suspended);
 
         node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn target_idle_sweep_preserves_active_remote_target() {
+        let (node, dir, clock) =
+            crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock(
+                "target-idle-active",
+                10_000,
+            );
+        node.update_input_policy(InputTunnelPolicyUpdate {
+            idle_timeout_secs: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+        *node.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_active_target".to_string(),
+            peer_id: "tdev_ctrl".to_string(),
+            role: InputTunnelRole::Target,
+            requested_edge: Some(DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: None,
+            capture_height: None,
+            started_at_ms: 10_000,
+            last_activity_ms: 10_000,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+        *node.shared.input_seat.lock().unwrap() = Some(CursorSeat::Remote);
+
+        clock.set(50_000);
+        let status = node.input_tunnel_status();
+        assert!(
+            status.active && status.session.is_some(),
+            "active Target controlled at Remote seat must survive idle sweep"
+        );
+        assert_eq!(
+            node.input_seat(),
+            Some(CursorSeat::Remote),
+            "Target session with Remote seat must remain Remote"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_target_tunnel_on_enter_restores_missing_slot() {
+        let (node, dir, clock) =
+            crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock(
+                "sync-target-none",
+                20_000,
+            );
+        let peer_id = DeviceId::from_id_pk(&[71u8; 32]);
+
+        assert!(node.shared.active_input_tunnel.lock().unwrap().is_none());
+        node.sync_target_tunnel_on_enter(&peer_id);
+        {
+            let guard = node.shared.active_input_tunnel.lock().unwrap();
+            let sess = guard.as_ref().expect("synthesized Target session");
+            assert_eq!(sess.role, InputTunnelRole::Target);
+            assert_eq!(sess.peer_id, peer_id.as_str());
+            assert_eq!(sess.started_at_ms, 20_000);
+            assert_eq!(sess.last_activity_ms, 20_000);
+        }
+
+        clock.set(22_000);
+        // Same-peer re-enter is idempotent (keeps original session & timestamp).
+        node.sync_target_tunnel_on_enter(&peer_id);
+        {
+            let guard = node.shared.active_input_tunnel.lock().unwrap();
+            let sess = guard.as_ref().expect("kept Target session");
+            assert_eq!(sess.peer_id, peer_id.as_str());
+            assert_eq!(sess.last_activity_ms, 20_000);
+        }
+
+        // Different-peer enter updates the Target session to the new controller.
+        let peer_b = DeviceId::from_id_pk(&[72u8; 32]);
+        node.sync_target_tunnel_on_enter(&peer_b);
+        {
+            let guard = node.shared.active_input_tunnel.lock().unwrap();
+            let sess = guard.as_ref().expect("switched Target session");
+            assert_eq!(sess.peer_id, peer_b.as_str());
+            assert_eq!(sess.last_activity_ms, 22_000);
+        }
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn set_input_policy_with_edge_none_preserves_active_engine_edge() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("policy-preserve-edge");
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.set_edge(ScreenEdge::Left);
+        }
+
+        let mut policy = node.input_policy();
+        policy.edge = None;
+        node.set_input_policy(policy).unwrap();
+
+        assert_eq!(
+            node.shared.input_engine.lock().unwrap().edge(),
+            ScreenEdge::Left,
+            "policy with edge=None must preserve the engine's current active edge"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rescue_seat_to_local_drains_leave_and_resets_wheel_rem() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rescue-leave-drain");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.resize(1920, 1080);
+            engine.local_move_delta(1920, 540, 2, 0);
+            let _ = engine.drain();
+            assert_eq!(engine.seat(), CursorSeat::Remote);
+        }
+        *node.shared.input_seat.lock().unwrap() = Some(CursorSeat::Remote);
+        *node.shared.input_wheel_rem.lock().unwrap() = (0.4, -0.6);
+
+        let _ = node.rescue_seat_to_local(false);
+
+        let frame = rx
+            .try_recv()
+            .expect("rescue must flush Leave over open channel");
+        let ev = InputEvent::from_frame(&frame).unwrap();
+        assert!(matches!(ev.kind, InputKind::Leave));
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+        assert_eq!(node.input_seat(), Some(CursorSeat::Local));
+        assert_eq!(*node.shared.input_wheel_rem.lock().unwrap(), (0.0, 0.0));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn drive_gesture_swipe_commits_with_strictly_monotonic_seq() {
+        let (node, dir, clock) =
+            crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock(
+                "gesture-seq-mono",
+                1_000,
+            );
+        let peer_id = DeviceId::from_id_pk(&[72u8; 32]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        *node.shared.input_peer.lock().unwrap() = Some(peer_id.clone());
+        node.shared
+            .peer_platforms
+            .lock()
+            .unwrap()
+            .insert(peer_id, "windows".to_string());
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.local_move_delta(100, 50, 2, 0);
+            let _ = engine.drain();
+        }
+        node.set_gesture_map(tetherly_core::gesture_map::GestureMap {
+            app_switch_mode: tetherly_core::gesture_map::AppSwitchMode::StickyChord,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut client = tetherly_core::InputClient::new(tetherly_core::MemorySink::default());
+        client.set_allow_keyboard(true);
+        client.set_allow_mouse(true);
+        let enter_seq = {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            let s = engine.next_seq();
+            engine.note_seq(s);
+            s
+        };
+        client.apply(InputEvent::enter(enter_seq)).unwrap();
+
+        // Start chord at t=1000.
+        node.drive_gesture_swipe(1).unwrap();
+        let mut all_events = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            all_events.push(InputEvent::from_frame(&frame).unwrap());
+        }
+        assert!(!all_events.is_empty());
+
+        // Expire chord silence window, then swipe again -> expired commit + fresh chord.
+        clock.set(1_000 + tetherly_core::gesture_map::STICKY_CHORD_SILENCE_MS + 100);
+        node.drive_gesture_swipe(1).unwrap();
+        let mut burst1 = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            burst1.push(InputEvent::from_frame(&frame).unwrap());
+        }
+        assert!(
+            burst1.len() >= 4,
+            "expired commit + fresh chord must emit at least 4 events, got {}",
+            burst1.len()
+        );
+        assert!(matches!(
+            burst1[0].kind,
+            InputKind::Key {
+                code: 0xA4,
+                down: false,
+                ..
+            }
+        ));
+        all_events.extend(burst1);
+
+        // Interrupt active chord with non-chord swipe(0) -> commit Alt-up + TaskView.
+        clock.set(1_000 + tetherly_core::gesture_map::STICKY_CHORD_SILENCE_MS + 200);
+        node.drive_gesture_swipe(0).unwrap();
+        let mut burst2 = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            burst2.push(InputEvent::from_frame(&frame).unwrap());
+        }
+        assert!(
+            burst2.len() >= 2,
+            "active chord commit + interrupting swipe must emit at least 2 events"
+        );
+        assert!(matches!(
+            burst2[0].kind,
+            InputKind::Key {
+                code: 0xA4,
+                down: false,
+                ..
+            }
+        ));
+        all_events.extend(burst2);
+
+        for pair in all_events.windows(2) {
+            assert!(
+                pair[0].seq < pair[1].seq,
+                "gesture event sequences must strictly increase: {} vs {}",
+                pair[0].seq,
+                pair[1].seq
+            );
+        }
+        for ev in all_events {
+            client.apply(ev).unwrap();
+        }
+        assert_eq!(
+            client.dropped(),
+            0,
+            "no gesture event may be dropped for seq clash"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn drive_input_wheel_accumulates_fractional_speed_and_clears_on_return() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("wheel-sub-unit");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        node.update_input_policy(InputTunnelPolicyUpdate {
+            wheel_speed: Some(0.4),
+            ..Default::default()
+        })
+        .unwrap();
+
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.resize(1920, 1080);
+            engine.local_move_delta(1920, 540, 2, 0);
+            let _ = engine.drain();
+            assert_eq!(engine.seat(), CursorSeat::Remote);
+        }
+        *node.shared.input_seat.lock().unwrap() = Some(CursorSeat::Remote);
+
+        // 0.4 -> 0, 0.8 -> 0, 1.2 -> 1 (rem ~0.2).
+        node.drive_input_wheel(0, 1).unwrap();
+        assert!(rx.try_recv().is_err(), "0.4 must accumulate, not emit 1");
+        node.drive_input_wheel(0, 1).unwrap();
+        assert!(rx.try_recv().is_err(), "0.8 must accumulate, not emit 1");
+        node.drive_input_wheel(0, 1).unwrap();
+        let f = rx.try_recv().expect("1.2 must emit 1 whole wheel detent");
+        let ev = InputEvent::from_frame(&f).unwrap();
+        assert_eq!(ev.kind, InputKind::Wheel { dx: 0, dy: 1 });
+        let rem_y = node.shared.input_wheel_rem.lock().unwrap().1;
+        assert!(
+            (rem_y - 0.2).abs() < 1e-6,
+            "expected remaining fraction ~0.2, got {rem_y}"
+        );
+
+        let _ = node.rescue_seat_to_local(false);
+        assert_eq!(
+            *node.shared.input_wheel_rem.lock().unwrap(),
+            (0.0, 0.0),
+            "returning to Local seat must reset wheel fractional remainder"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reverse_enforces_lock_corner_and_modifier_across_event_and_heartbeat() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("reverse-gates");
+        let peer_id = DeviceId::from_id_pk(&[73u8; 32]);
+
+        node.shared.topology_layout.lock().unwrap().display = DisplayRect::new(1920, 1080, 1.0);
+        node.shared
+            .topology_layout
+            .lock()
+            .unwrap()
+            .config
+            .corner_lock_size_px = 40;
+        node.shared
+            .topology_layout
+            .lock()
+            .unwrap()
+            .neighbors
+            .insert(
+                DisplayEdge::Left,
+                EdgeNeighbor {
+                    peer_id: peer_id.to_string(),
+                    peer_edge: DisplayEdge::Right,
+                    offset: 0,
+                },
+            );
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.set_edge(ScreenEdge::Left);
+        }
+        *node.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_rev_gates".into(),
+            peer_id: peer_id.to_string(),
+            role: InputTunnelRole::Target,
+            requested_edge: Some(DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: None,
+            capture_height: None,
+            started_at_ms: 10_000,
+            last_activity_ms: 10_000,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+        node.shared.reverse_zone_dirty.store(true, Ordering::SeqCst);
+        node.shared
+            .reverse_local_owner
+            .store(true, Ordering::SeqCst);
+
+        // 1. Corner lock blocks maybe_auto_reverse and clears dwell state.
+        let now = std::time::Instant::now();
+        *node.shared.reverse_arm_since.lock().unwrap() = Some(now);
+        *node.shared.reverse_last_tick.lock().unwrap() = Some(now);
+        *node.shared.reverse_pinned_touch.lock().unwrap() = Some((now, 0, 10, 1920, 1080));
+        node.maybe_auto_reverse(0, 10, -2, 0, 1920, 1080);
+        assert!(node.shared.reverse_arm_since.lock().unwrap().is_none());
+        assert!(node.shared.reverse_last_tick.lock().unwrap().is_none());
+        assert!(node.shared.reverse_pinned_touch.lock().unwrap().is_none());
+        assert!(node.shared.last_auto_reverse.lock().unwrap().is_none());
+
+        // 2. Heartbeat also clears blocked corner anchor instead of advancing dwell.
+        node.spawn_reverse_pinned_heartbeat();
+        *node.shared.reverse_arm_since.lock().unwrap() =
+            Some(now - std::time::Duration::from_millis(5_000));
+        *node.shared.reverse_last_tick.lock().unwrap() = Some(now);
+        *node.shared.reverse_pinned_touch.lock().unwrap() = Some((now, 0, 10, 1920, 1080));
+        node.shared.reverse_dwell_wake.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert!(
+            node.shared.reverse_pinned_touch.lock().unwrap().is_none(),
+            "heartbeat must clear corner-blocked anchor"
+        );
+        assert!(node.shared.last_auto_reverse.lock().unwrap().is_none());
+
+        // 3. Outbound manual lock blocks away from corner as well.
+        node.set_input_lock(true, None, None, false).unwrap();
+        assert!(node.is_reverse_edge_blocked(0, 540, 1920, 1080));
+        *node.shared.reverse_pinned_touch.lock().unwrap() =
+            Some((std::time::Instant::now(), 0, 540, 1920, 1080));
+        node.maybe_auto_reverse(0, 540, -2, 0, 1920, 1080);
+        assert!(node.shared.last_auto_reverse.lock().unwrap().is_none());
+        node.set_input_lock(false, None, None, false).unwrap();
+
+        // 4. Crossing modifier blocks when configured modifier isn't held.
+        node.shared
+            .topology_layout
+            .lock()
+            .unwrap()
+            .config
+            .corner_lock_size_px = 0;
+        assert!(!node.is_reverse_edge_blocked(0, 540, 1920, 1080));
+        let mut pol = node.input_policy();
+        pol.edge = None;
+        pol.crossing_modifier = crate::store::CrossingModifier::Alt;
+        node.set_input_policy(pol).unwrap();
+        assert_eq!(
+            node.is_reverse_edge_blocked(0, 540, 1920, 1080),
+            !crate::platform::is_crossing_modifier_held(crate::store::CrossingModifier::Alt)
+        );
+        if !crate::platform::is_crossing_modifier_held(crate::store::CrossingModifier::Alt) {
+            let t = std::time::Instant::now();
+            *node.shared.reverse_pinned_touch.lock().unwrap() = Some((t, 0, 540, 1920, 1080));
+            node.maybe_auto_reverse(0, 540, -2, 0, 1920, 1080);
+            assert!(node.shared.reverse_pinned_touch.lock().unwrap().is_none());
+            assert!(node.shared.last_auto_reverse.lock().unwrap().is_none());
+        }
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn input_lock_snapshot_timed_expiration_cas_emits_once() {
+        let (node, dir, clock) =
+            crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock(
+                "lock-expiry-cas",
+                10_000,
+            );
+        let snap = node.set_input_lock(true, None, Some(5), false).unwrap();
+        assert!(snap.locked);
+        assert_eq!(snap.expires_at_ms, Some(15_000));
+        assert_ne!(
+            node.shared
+                .input_manual_lock_state
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        let mut events = node.subscribe();
+        while events.try_recv().is_ok() {}
+
+        // Advance past expiration; call input_lock_snapshot repeatedly (and across threads).
+        clock.set(16_000);
+        let s1 = node.input_lock_snapshot();
+        let s2 = node.input_lock_snapshot();
+        assert!(!s1.locked);
+        assert!(!s2.locked);
+        assert_eq!(
+            node.shared
+                .input_manual_lock_state
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        let expired_traces = node
+            .input_trace_snapshot()
+            .into_iter()
+            .filter(|e| e.kind == "lock_expired")
+            .count();
+        assert_eq!(
+            expired_traces, 1,
+            "timed lock expiry CAS must emit lock_expired trace once"
+        );
+        assert!(events.try_recv().is_ok(), "first snapshot emits UiEvent");
+        assert!(
+            events.try_recv().is_err(),
+            "subsequent snapshot calls must not duplicate UiEvent"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn send_input_events_never_sheds_move_after_enter() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("enter-move-noshed");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+
+        let batch = vec![
+            InputEvent::enter(1),
+            InputEvent::move_to(2, 123, 456),
+            InputEvent::move_to(3, 789, 100),
+        ];
+        node.send_input_events(batch, "test").unwrap();
+
+        let f1 = rx.try_recv().expect("Enter preserved");
+        let f2 = rx
+            .try_recv()
+            .expect("Move immediately following Enter must not be shed");
+        assert_eq!(InputEvent::from_frame(&f1).unwrap().kind, InputKind::Enter);
+        assert_eq!(
+            InputEvent::from_frame(&f2).unwrap().kind,
+            InputKind::Move { x: 123, y: 456 }
+        );
+        assert!(rx.try_recv().is_err(), "only the later stray Move is shed");
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn inset_target_cursor_after_leave_bounds_respects_negative_virtual_origin() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("inset-vdesktop");
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.set_edge(ScreenEdge::Left);
+        }
+        // Left-aligned secondary monitor gives negative origin vx = -1920, vw = 3840.
+        node.shared.input_sink.lock().unwrap().cursor = (0, 32_768);
+        let res = node.inset_target_cursor_after_leave_bounds((-1920, 0, 3840, 1080));
+        let (wx, _wy) = res.expect("left edge pin at x=0 must inset inward by 16px");
+        assert_eq!(
+            wx,
+            -1920 + 16,
+            "inset warp must translate into virtual desktop coordinates"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn hub_multi_neighbor_target_local_owner_switches_toward_other_neighbor() {
+        let (hub, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("hub-target-switch");
+        let left_peer = DeviceId::from_id_pk(&[74u8; 32]);
+        let right_peer = DeviceId::from_id_pk(&[75u8; 32]);
+        {
+            let mut live = hub.shared.live.lock().unwrap();
+            live.insert(left_peer.clone(), dummy_live_peer(&left_peer));
+            live.insert(right_peer.clone(), dummy_live_peer(&right_peer));
+        }
+        {
+            let mut layout = hub.shared.topology_layout.lock().unwrap();
+            layout.display = DisplayRect::new(1920, 1080, 1.0);
+            layout.neighbors.insert(
+                DisplayEdge::Left,
+                EdgeNeighbor {
+                    peer_id: left_peer.to_string(),
+                    peer_edge: DisplayEdge::Right,
+                    offset: 0,
+                },
+            );
+            layout.neighbors.insert(
+                DisplayEdge::Right,
+                EdgeNeighbor {
+                    peer_id: right_peer.to_string(),
+                    peer_edge: DisplayEdge::Left,
+                    offset: 0,
+                },
+            );
+        }
+        *hub.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_hub_target".into(),
+            peer_id: left_peer.to_string(),
+            role: InputTunnelRole::Target,
+            requested_edge: Some(DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: None,
+            capture_height: None,
+            started_at_ms: 10_000,
+            last_activity_ms: 10_000,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+        hub.shared.reverse_zone_dirty.store(true, Ordering::SeqCst);
+        hub.shared.reverse_local_owner.store(true, Ordering::SeqCst);
+        let now = std::time::Instant::now();
+        *hub.shared.reverse_pinned_touch.lock().unwrap() = Some((now, 0, 540, 1920, 1080));
+
+        // Move toward the opposite live neighbor (Right) while holding Target local ownership.
+        let _ = hub.drive_input_delta(1918, 540, 6, 0, 1920, 1080);
+
+        assert!(
+            hub.shared.last_auto_reverse.lock().unwrap().is_none(),
+            "must not hijack into reverse takeover toward left_peer while moving toward right_peer"
+        );
+        assert!(
+            hub.shared.reverse_pinned_touch.lock().unwrap().is_none(),
+            "switching toward another neighbor must clear stale reverse dwell anchor"
+        );
+        assert_eq!(
+            *hub.shared.preferred_roam_target.lock().unwrap(),
+            Some((DisplayEdge::Right, right_peer)),
+            "hub Target owner approaching right_peer must retarget preferred_roam_target"
+        );
+
+        hub.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

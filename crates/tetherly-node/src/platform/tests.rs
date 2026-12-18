@@ -63,6 +63,30 @@ mod input_tests {
         );
     }
 
+    #[test]
+    fn deskflow_cursor_owners_idle_only_release_returns_show() {
+        use super::{CursorHideOwner as O, CursorOp, DeskflowCursorOwners};
+        let mut c = DeskflowCursorOwners::default();
+        assert_eq!(c.acquire(O::Idle), CursorOp::Hide);
+        assert_eq!(c.release(O::Idle), CursorOp::Show);
+        assert!(!c.hidden());
+        assert_eq!(c.release(O::Idle), CursorOp::None);
+
+        // Releasing both Idle and Capture when only Idle was held must still
+        // emit CursorOp::Show (regression guard for set_mouse_cursor_associated(true)).
+        assert_eq!(c.acquire(O::Idle), CursorOp::Hide);
+        let was_hidden = c.hidden();
+        let _ = c.release(O::Idle);
+        let _ = c.release(O::Capture);
+        let op = if was_hidden && !c.hidden() {
+            CursorOp::Show
+        } else {
+            CursorOp::None
+        };
+        assert_eq!(op, CursorOp::Show);
+        assert!(!c.hidden());
+    }
+
     /// v0.2.32: Windows cursor hiding (Deskflow MSWindowsScreen idiom —
     /// `SetSystemCursor(CopyIcon(blank), OCR_*)` for every system cursor id,
     /// restored by `SystemParametersInfo(SPI_SETCURSORS)`). The id table and
@@ -442,18 +466,17 @@ mod input_tests {
             !super::take_warp_echo(736, 478),
             "a second event at the anchor is the hand's slow motion, not an echo"
         );
-        assert!(!super::PENDING_WARP_VALID.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!super::warp_marker_fresh());
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn consume_silent_warp_delta_handles_crossing_entry_recenter_and_exact_echo() {
         use super::hook_move_state;
-        use std::sync::atomic::Ordering;
 
         let _gate = super::warp_state_test_gate();
         hook_move_state::clear_baseline();
-        super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+        super::clear_pending_warp();
 
         // 1. Crossing entry silent warp: cursor reaches top edge (418, 0),
         //    parks silently at (735, 478). An in-flight pre-warp move at
@@ -465,14 +488,14 @@ mod input_tests {
         assert!(!hook_move_state::take_warp_echo_reset_baseline(412, 0));
         assert_eq!(hook_move_state::consume_silent_warp_delta(412, 0), None);
         assert_eq!(hook_move_state::advance(412, 0, None), (-6, 0));
-        assert!(super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert!(super::warp_marker_fresh());
 
         assert!(!hook_move_state::take_warp_echo_reset_baseline(723, 470));
         assert_eq!(
             hook_move_state::consume_silent_warp_delta(723, 470),
             Some((-12, -8))
         );
-        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert!(!super::warp_marker_fresh());
         assert_eq!(hook_move_state::advance(726, 468, None), (3, -2));
 
         // 2. Recenter during LMB drag: cursor drifts to (1103, 478), warps
@@ -485,13 +508,13 @@ mod input_tests {
             hook_move_state::consume_silent_warp_delta(745, 480),
             Some((10, 2))
         );
-        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert!(!super::warp_marker_fresh());
         assert_eq!(hook_move_state::advance(749, 481, None), (4, 1));
 
         // 3. Exact echo at warp target still consumes via take_warp_echo_reset_baseline.
         super::mark_pending_warp(735, 478);
         assert!(hook_move_state::take_warp_echo_reset_baseline(735, 478));
-        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert!(!super::warp_marker_fresh());
         assert_eq!(hook_move_state::consume_silent_warp_delta(740, 480), None);
     }
 
@@ -1158,7 +1181,7 @@ mod secure_input_tests {
     #[test]
     fn mac_roaming_recenter_needed_widens_deadband_with_safe_edge_margin() {
         use crate::platform::{mac_roaming_recenter_needed, roaming_recenter_target};
-        // 1470x956 centered at (735, 478) -> limit_x = 735 - 96 = 639, limit_y = 478 - 96 = 382
+        // 1470x956 centered at (735, 478) -> margin=(40,40), limit_x = 695, limit_y = 438
         let (rx, ry) = roaming_recenter_target(1470, 956);
         assert_eq!((rx, ry), (735, 478));
         // Wide paragraph drag beyond legacy w/4 (367px) stays inside deadband without warping.
@@ -1178,14 +1201,174 @@ mod secure_input_tests {
             1470,
             956
         ));
-        // Approaching within 96px edge margin triggers recenter before OS screen clamping.
-        assert!(mac_roaming_recenter_needed(rx + 640, ry, rx, ry, 1470, 956));
-        assert!(mac_roaming_recenter_needed(rx, ry + 383, rx, ry, 1470, 956));
-
-        // 1920x1080 centered at (960, 540) -> limit_x = 864, limit_y = 444
         assert!(!mac_roaming_recenter_needed(
-            1800, 540, 960, 540, 1920, 1080
+            rx + 695,
+            ry,
+            rx,
+            ry,
+            1470,
+            956
         ));
-        assert!(mac_roaming_recenter_needed(1850, 540, 960, 540, 1920, 1080));
+        // Approaching within 40px edge margin triggers recenter before OS screen clamping.
+        assert!(mac_roaming_recenter_needed(rx + 696, ry, rx, ry, 1470, 956));
+        assert!(!mac_roaming_recenter_needed(
+            rx,
+            ry + 438,
+            rx,
+            ry,
+            1470,
+            956
+        ));
+        assert!(mac_roaming_recenter_needed(rx, ry + 439, rx, ry, 1470, 956));
+
+        // 1920x1080 centered at (960, 540) -> margin=(40,40), limit_x = 920, limit_y = 500
+        assert!(!mac_roaming_recenter_needed(
+            1880, 540, 960, 540, 1920, 1080
+        ));
+        assert!(mac_roaming_recenter_needed(1881, 540, 960, 540, 1920, 1080));
+
+        // 800x600 centered at (400, 300) -> margin=(40,30), limit_x = 360, limit_y = 270
+        assert!(!mac_roaming_recenter_needed(
+            400 + 360,
+            300,
+            400,
+            300,
+            800,
+            600
+        ));
+        assert!(mac_roaming_recenter_needed(
+            400 + 361,
+            300,
+            400,
+            300,
+            800,
+            600
+        ));
+        assert!(!mac_roaming_recenter_needed(
+            400,
+            300 + 270,
+            400,
+            300,
+            800,
+            600
+        ));
+        assert!(mac_roaming_recenter_needed(
+            400,
+            300 + 271,
+            400,
+            300,
+            800,
+            600
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn mac_roaming_recenter_needed_overlap_with_hook_delta_is_bogus() {
+        use crate::platform::{
+            hook_delta_is_bogus, mac_roaming_recenter_needed, roaming_recenter_target,
+        };
+
+        for (w, h) in [
+            (800, 600),
+            (1470, 956),
+            (1512, 982),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            let (rx, ry) = roaming_recenter_target(w, h);
+            let mut saw_x_trigger = false;
+            for dx in 1..=rx {
+                if mac_roaming_recenter_needed(rx + dx, ry, rx, ry, w, h) {
+                    saw_x_trigger = true;
+                    assert!(
+                        hook_delta_is_bogus(dx, 0, w, h),
+                        "{w}x{h}: dx={dx} triggered recenter but hook_delta_is_bogus was false"
+                    );
+                    assert!(
+                        hook_delta_is_bogus(-dx, 0, w, h),
+                        "{w}x{h}: -dx=-{dx} triggered recenter but hook_delta_is_bogus was false"
+                    );
+                }
+            }
+            assert!(saw_x_trigger, "{w}x{h}: expected X recenter trigger");
+
+            let mut saw_y_trigger = false;
+            for dy in 1..=ry {
+                if mac_roaming_recenter_needed(rx, ry + dy, rx, ry, w, h) {
+                    saw_y_trigger = true;
+                    assert!(
+                        hook_delta_is_bogus(0, dy, w, h),
+                        "{w}x{h}: dy={dy} triggered recenter but hook_delta_is_bogus was false"
+                    );
+                    assert!(
+                        hook_delta_is_bogus(0, -dy, w, h),
+                        "{w}x{h}: -dy=-{dy} triggered recenter but hook_delta_is_bogus was false"
+                    );
+                }
+            }
+            assert!(saw_y_trigger, "{w}x{h}: expected Y recenter trigger");
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn hook_move_state_epoch_invalidation_resets_baseline_and_avoids_phantom_delta() {
+        use super::hook_move_state;
+
+        let _gate = super::warp_state_test_gate();
+        hook_move_state::clear_baseline();
+        assert!(!hook_move_state::has_baseline());
+
+        assert_eq!(hook_move_state::advance(100, 100, None), (0, 0));
+        assert!(hook_move_state::has_baseline());
+        assert_eq!(hook_move_state::advance(110, 105, None), (10, 5));
+
+        super::bump_cursor_baseline_epoch();
+        assert!(!hook_move_state::has_baseline());
+
+        // First move after epoch bump returns (0, 0) instead of a phantom jump.
+        assert_eq!(hook_move_state::advance(1200, 800, None), (0, 0));
+        assert!(hook_move_state::has_baseline());
+        assert_eq!(hook_move_state::advance(1206, 804, None), (6, 4));
+
+        // Explicit anchor establishes baseline at the current epoch.
+        super::bump_cursor_baseline_epoch();
+        assert!(!hook_move_state::has_baseline());
+        hook_move_state::anchor(500, 300);
+        assert!(hook_move_state::has_baseline());
+        assert_eq!(hook_move_state::advance(504, 298, None), (4, -2));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn warp_marker_overwrite_does_not_wipe_newer_warp() {
+        let _gate = super::warp_state_test_gate();
+        super::clear_pending_warp();
+        assert!(!super::warp_marker_fresh());
+
+        super::mark_pending_warp(100, 100);
+        assert!(super::warp_marker_fresh());
+
+        // Newer warp overwrites cleanly; stale echo at old position must not consume it.
+        super::mark_pending_warp(500, 500);
+        assert!(!super::take_warp_echo(100, 100));
+        assert!(super::warp_marker_fresh());
+        assert!(super::take_warp_echo(500, 500));
+        assert!(!super::warp_marker_fresh());
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    #[test]
+    fn clamped_axis_delta_handles_negative_and_multi_monitor_origin() {
+        // Left secondary monitor (-1920..0) + primary (0..1920) => virtual (vx=-1920, vw=3840).
+        let (vx, vw) = (-1920, 3840);
+        // Primary left edge (x=0) is interior in virtual desktop: must NOT use HID delta.
+        assert_eq!(super::clamped_axis_delta(0 - vx, 0, -9, vw), 0);
+        // True left edge of virtual desktop (x=-1920) clamped moving left: uses HID delta.
+        assert_eq!(super::clamped_axis_delta(-1920 - vx, 0, -9, vw), -9);
+        // True right edge of virtual desktop (x=1919) clamped moving right: uses HID delta.
+        assert_eq!(super::clamped_axis_delta(1919 - vx, 0, 11, vw), 11);
+        assert_eq!(super::clamped_axis_delta(1919 - vx, 0, -11, vw), 0);
     }
 }

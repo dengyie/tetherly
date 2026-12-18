@@ -302,12 +302,26 @@ impl Node {
                             };
                             if !is_session_target && node.is_input_inbound_blocked() {
                                 if client.focused() {
-                                    let _ = client.apply(InputEvent::leave(ev.seq));
+                                    node.notify_controller_inbound_blocked(&peer_id);
+                                    client.advance_seq_only(ev.seq);
+                                    client.on_peer_gone();
+                                    if last_target_rect.take().is_some() {
+                                        client.sink_mut().set_target_monitor_rect(None);
+                                    }
+                                    *node.shared.input_sink.lock().expect("sink") =
+                                        client.sink().memory().clone();
                                     node.release_input_tunnel_local("inbound blocked");
                                     node.note_controller_left();
-                                    if last_seat_synced != Some(CursorSeat::Local) {
-                                        *node.shared.input_seat.lock().expect("seat") =
-                                            Some(CursorSeat::Local);
+                                    let old_seat = {
+                                        let mut seat_guard =
+                                            node.shared.input_seat.lock().expect("seat");
+                                        let old = *seat_guard;
+                                        *seat_guard = Some(CursorSeat::Local);
+                                        old
+                                    };
+                                    if old_seat != Some(CursorSeat::Local)
+                                        || last_seat_synced != Some(CursorSeat::Local)
+                                    {
                                         last_seat_synced = Some(CursorSeat::Local);
                                         node.emit(UiEvent::input_seat_changed(
                                             "local",
@@ -320,7 +334,8 @@ impl Node {
                                 }
                                 continue;
                             }
-                            if matches!(ev.kind, InputKind::Enter) {
+                            let is_fresh_seq = ev.seq > client.last_seq();
+                            if is_fresh_seq && matches!(ev.kind, InputKind::Enter) {
                                 // Guard against two physical mice fighting
                                 // simultaneously: ignore a competing Enter if
                                 // another peer actively moved within 1.5s.
@@ -351,7 +366,8 @@ impl Node {
                                 *node.shared.input_peer.lock().expect("input_peer") =
                                     Some(peer_id.clone());
                                 node.sync_target_tunnel_on_enter(&peer_id);
-                            } else if !client.focused()
+                            } else if !matches!(ev.kind, InputKind::Enter)
+                                && !client.focused()
                                 && (node.active_tunnel_role() == Some(InputTunnelRole::Controller)
                                     || check_another_peer_focused())
                             {
@@ -364,7 +380,7 @@ impl Node {
                             // to the received rem coords vs the sink math.
                             // Low volume: one line per crossing + 2.
                             match &ev.kind {
-                                InputKind::Enter => {
+                                InputKind::Enter if is_fresh_seq => {
                                     if node.shared.input_real_sink.is_some() {
                                         crate::platform::discard_pending_input_moves();
                                     }
@@ -376,6 +392,7 @@ impl Node {
                                     node.note_controller_entered();
                                     entry_moves_logged.store(0, Ordering::SeqCst);
                                 }
+                                InputKind::Enter => {}
                                 InputKind::Button { mask, down } => {
                                     #[cfg(target_os = "macos")]
                                     if *down && mask & tetherly_core::BTN_LEFT != 0 {
@@ -471,8 +488,10 @@ impl Node {
                             // `ReleaseAll` only flushes held keys and never triggers drag
                             // probes, Esc injection, or edge cursor parking.
                             let probe_lmb = is_leave
+                                && is_fresh_seq
                                 && !is_session_target
                                 && client.take_left_button_for_drag_probe();
+                            let applied_before = client.applied();
                             let ev_kind_name = match &ev.kind {
                                 InputKind::Enter => "enter",
                                 InputKind::Leave => "leave",
@@ -515,7 +534,7 @@ impl Node {
                                 .input_rx_dropped
                                 .store(client.dropped(), Ordering::SeqCst);
                             if let Ok(leave_opt) = apply_res {
-                                if is_leave {
+                                if is_leave && client.applied() > applied_before {
                                     if is_session_target {
                                         client.release_all_inputs();
                                     } else {
@@ -523,6 +542,18 @@ impl Node {
                                         node.note_controller_left();
                                         if probe_lmb {
                                             let baseline = node.drag_baseline();
+                                            let leave_epoch =
+                                                crate::platform::cursor_baseline_epoch();
+                                            let leave_reverse_move = *node
+                                                .shared
+                                                .reverse_last_move
+                                                .lock()
+                                                .expect("reverse_move");
+                                            let leave_reverse_pos = *node
+                                                .shared
+                                                .reverse_last_pos
+                                                .lock()
+                                                .expect("reverse_pos");
                                             let probe_node = node.clone_handle();
                                             let ctrl_peer = peer_id.clone();
                                             tokio::spawn(async move {
@@ -573,36 +604,55 @@ impl Node {
                                                         );
                                                     }
                                                 }
+                                                let moved_locally = *probe_node
+                                                    .shared
+                                                    .reverse_last_move
+                                                    .lock()
+                                                    .expect("reverse_move")
+                                                    != leave_reverse_move
+                                                    || *probe_node
+                                                        .shared
+                                                        .reverse_last_pos
+                                                        .lock()
+                                                        .expect("reverse_pos")
+                                                        != leave_reverse_pos;
                                                 if probe_node.input_seat()
                                                     != Some(CursorSeat::Remote)
+                                                    && crate::platform::cursor_baseline_epoch()
+                                                        == leave_epoch
+                                                    && !moved_locally
                                                 {
-                                                    let screen = crate::platform::screen_size();
+                                                    let bounds = crate::platform::cached_virtual_desktop_bounds();
                                                     if probe_node
-                                                        .park_target_cursor_after_leave(
+                                                        .park_target_cursor_after_leave_bounds(
                                                             Node::TARGET_PARK_ON_LEAVE,
-                                                            screen,
+                                                            bounds,
                                                         )
                                                         .is_none()
                                                     {
-                                                        probe_node.inset_target_cursor_after_leave(
-                                                            screen,
-                                                        );
+                                                        probe_node
+                                                            .inset_target_cursor_after_leave_bounds(
+                                                                bounds,
+                                                            );
                                                     }
                                                 }
                                             });
                                         } else {
-                                            let screen = crate::platform::screen_size();
+                                            let bounds =
+                                                crate::platform::cached_virtual_desktop_bounds();
                                             if node
-                                                .park_target_cursor_after_leave(
+                                                .park_target_cursor_after_leave_bounds(
                                                     Node::TARGET_PARK_ON_LEAVE,
-                                                    screen,
+                                                    bounds,
                                                 )
                                                 .is_none()
                                             {
-                                                node.inset_target_cursor_after_leave(screen);
+                                                node.inset_target_cursor_after_leave_bounds(bounds);
                                             }
                                         }
                                     }
+                                } else if probe_lmb {
+                                    node.release_local_lmb();
                                 }
                                 if let Some(leave) = leave_opt {
                                     if let Ok(f) = leave.to_frame() {
@@ -684,6 +734,9 @@ impl Node {
                                     }
                                 }
                             } else {
+                                if probe_lmb {
+                                    node.release_local_lmb();
+                                }
                                 // A rejected seq means a replayed or
                                 // reordered frame arrived: log it so
                                 // desyncs stay diagnosable instead of
@@ -767,7 +820,9 @@ impl Node {
             // Always release held buttons and modifier keys on the physical
             // sink when an inbound session closes, even if a reverse takeover
             // already promoted this node to Controller (`!still_current`).
-            client.sink_mut().set_target_monitor_rect(None);
+            if last_target_rect.is_some() {
+                client.sink_mut().set_target_monitor_rect(None);
+            }
             client.release_all_inputs();
             if still_current {
                 client.on_peer_gone();
