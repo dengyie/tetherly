@@ -154,9 +154,7 @@ class ForegroundKeepStateMachineTest {
         )
         for (inactive in listOf(
             ForegroundKeepState.STOPPED,
-            ForegroundKeepState.FAILED,
             ForegroundKeepState.TIMED_OUT,
-            ForegroundKeepState.RESTART_PENDING,
         )) {
             assertTrue(
                 ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
@@ -166,5 +164,36 @@ class ForegroundKeepStateMachineTest {
                 ),
             )
         }
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.RESTART_PENDING,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.STOPPED,
+                hostActionBusy = true,
+            ),
+        )
+        assertTrue(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = true,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = false,
+            ),
+        )
     }
 }

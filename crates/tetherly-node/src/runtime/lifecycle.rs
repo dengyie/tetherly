@@ -318,6 +318,8 @@ impl Node {
             pending_out: Mutex::new(HashMap::new()),
             active_transfers: Mutex::new(HashMap::new()),
             in_flight_inbound: Mutex::new(std::collections::HashSet::new()),
+            next_inbound_accept_seq: AtomicU64::new(0),
+            inbound_accept_seqs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_chunk_idle_ms: AtomicU64::new(crate::runtime::files::TEST_CHUNK_IDLE_INERT_MS),
             #[cfg(test)]
@@ -1327,6 +1329,11 @@ impl Node {
             let _ = tx.send(());
         }
         self.shared.pending_out.lock().expect("pending").clear();
+        self.shared
+            .inbound_accept_seqs
+            .lock()
+            .expect("inbound_accept_seqs")
+            .clear();
         // Reuse the normal terminal transition so shutdown updates failure
         // statistics, outbox history, and observers exactly like timeout or
         // user cancellation. Collect IDs first because the transition also

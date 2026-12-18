@@ -111,11 +111,19 @@ internal object ForegroundKeepAutoStartPolicy {
         isUiForeground: Boolean,
         connState: Int,
         serviceState: ForegroundKeepState,
+        hostActionBusy: Boolean = false,
+        retryFailedAllowed: Boolean = true,
     ): Boolean {
-        if (!isUiForeground) return false
+        if (!isUiForeground || hostActionBusy) return false
         if (connState != 2) return false
-        return serviceState != ForegroundKeepState.STARTING &&
-            serviceState != ForegroundKeepState.RUNNING
+        return when (serviceState) {
+            ForegroundKeepState.STOPPED,
+            ForegroundKeepState.TIMED_OUT -> true
+            ForegroundKeepState.FAILED -> retryFailedAllowed
+            ForegroundKeepState.STARTING,
+            ForegroundKeepState.RUNNING,
+            ForegroundKeepState.RESTART_PENDING -> false
+        }
     }
 }
 
@@ -586,6 +594,26 @@ class ForegroundKeep : Service() {
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
             } catch (_: Throwable) {
                 lifecycle.markFailed()
+            }
+        }
+
+        /** Starts ForegroundKeep only if the native session is already live-connected, without re-attaching it. */
+        fun startIfSessionConnected(ctx: Context): Boolean {
+            if (TetherlyApp.instance.session.state() != 2) return false
+            stopRequested.set(false)
+            if (!lifecycle.markStarting()) return false
+            RestartCoordinator.cancel()
+            if (stopRequested.get() || TetherlyApp.instance.session.state() != 2) {
+                lifecycle.markStopped()
+                return false
+            }
+            return try {
+                val i = Intent(ctx, ForegroundKeep::class.java)
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+                true
+            } catch (_: Throwable) {
+                lifecycle.markFailed()
+                false
             }
         }
 

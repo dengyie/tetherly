@@ -391,6 +391,7 @@ private fun TetherlyMainScreen(
     }
     var activeAttachedHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var hostActionBusy by remember { mutableStateOf(false) }
+    val disconnectEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     var hostBeingEdited by remember { mutableStateOf<SavedHost?>(null) }
     var hostPendingRemove by remember { mutableStateOf<SavedHost?>(null) }
     var showAppPickerDialog by rememberSaveable { mutableStateOf(false) }
@@ -556,6 +557,7 @@ private fun TetherlyMainScreen(
     fun disconnectSession() {
         if (hostActionBusy) return
         hostActionBusy = true
+        disconnectEpoch.incrementAndGet()
         scope.launch {
             try {
                 invalidatePendingPullMirror("disconnected")
@@ -1173,7 +1175,9 @@ private fun TetherlyMainScreen(
             activeHostId = activeAttachedHostId,
             allHosts = savedHosts,
         )
+        var autoStartAttemptedThisConnect = false
         while (isActive) {
+            val epochBeforePoll = disconnectEpoch.get()
             val pendingProtectedSnapshot = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
             val poll = withContext(Dispatchers.IO) {
                 val st = session.state()
@@ -1202,6 +1206,11 @@ private fun TetherlyMainScreen(
                     fileTransfers = transfers,
                     parity = parity,
                 )
+            }
+            if (disconnectEpoch.get() != epochBeforePoll) {
+                autoStartAttemptedThisConnect = false
+                delay(1_000L)
+                continue
             }
             if (poll.state != connState) {
                 if (poll.state == 3) {
@@ -1239,13 +1248,22 @@ private fun TetherlyMainScreen(
             activeAddr = poll.addr
             routeKind = poll.route
             deviceId = poll.deviceId
-            if (ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+            if (poll.state != 2) {
+                autoStartAttemptedThisConnect = false
+            } else if (ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
                     isUiForeground = isForeground,
                     connState = poll.state,
                     serviceState = ForegroundKeep.state,
+                    hostActionBusy = hostActionBusy,
+                    retryFailedAllowed = !autoStartAttemptedThisConnect,
                 )
             ) {
-                ForegroundKeep.start(context.applicationContext)
+                autoStartAttemptedThisConnect = true
+                withContext(Dispatchers.IO) {
+                    if (disconnectEpoch.get() == epochBeforePoll && !hostActionBusy) {
+                        ForegroundKeep.startIfSessionConnected(context.applicationContext)
+                    }
+                }
             }
             if (poll.state == 2 && prefs.pin.isNotEmpty()) {
                 prefs.pin = ""
