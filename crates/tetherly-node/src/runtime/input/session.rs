@@ -200,11 +200,14 @@ impl Node {
         if events.is_empty() {
             return Ok(());
         }
-        let is_move = |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
-        let mut frames = events
-            .iter()
-            .map(|ev| Ok((is_move(ev), ev.seq, ev.to_frame()?)))
-            .collect::<Result<std::collections::VecDeque<_>, CoreError>>()?;
+        let mut frames = std::collections::VecDeque::with_capacity(events.len());
+        let mut prev_was_enter = false;
+        for ev in events {
+            let is_sheddable_move =
+                matches!(ev.kind, tetherly_core::InputKind::Move { .. }) && !prev_was_enter;
+            prev_was_enter = matches!(ev.kind, tetherly_core::InputKind::Enter);
+            frames.push_back((is_sheddable_move, ev.seq, ev.to_frame()?));
+        }
         while !frames.is_empty() {
             let chunk_len = frames.len().min(CHUNK_MAX);
             let essential = frames
@@ -391,6 +394,8 @@ impl Node {
                     }
                 }
                 tetherly_api::RemoteInputItem::ReleaseAll => {
+                    wheel_rem_x = 0.0;
+                    wheel_rem_y = 0.0;
                     let s1 = next_seq;
                     let s2 = s1.saturating_add(1);
                     let s3 = s2.saturating_add(1);
@@ -520,8 +525,12 @@ impl Node {
         {
             let mut sink = self.shared.input_sink.lock().expect("sink");
             let (w, h) = crate::platform::screen_size();
-            sink.cursor = (w / 2, h / 2);
+            sink.cursor = (
+                Self::px_to_screen_units(w / 2, w.max(1) as u32),
+                Self::px_to_screen_units(h / 2, h.max(1) as u32),
+            );
         }
+        *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
         *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
         self.emit(UiEvent::input_seat_changed("remote", true, None));
     }
@@ -1078,6 +1087,7 @@ impl Node {
                 .unwrap_or_else(|| "unspecified".to_string());
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
             self.reset_embedded_session_flags();
             if state.embedded {
                 self.close_remote_session_input();
@@ -1210,6 +1220,7 @@ impl Node {
         }
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
         self.clear_reverse_mirror(Some(&state.session_id));
         self.reset_embedded_session_flags();
         let clean_reason = InputTunnelValidator::sanitize_reason(&frame.reason);
@@ -1324,6 +1335,7 @@ impl Node {
             let peer = DeviceId::parse(&s.peer_id).ok();
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            *self.shared.rd_wheel_rem.lock().expect("rd_wheel_rem") = (0.0, 0.0);
             self.clear_reverse_mirror(Some(&s.session_id));
             if s.peer_id == "airplay" {
                 self.shared.airplay.stop();

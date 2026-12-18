@@ -60,13 +60,23 @@ fn main() -> Result<()> {
     // Windows debug builds only get a 1 MiB primary thread stack, which can
     // overflow inside unoptimized CLI/tokio setup before dispatch runs. Keep
     // `main()` tiny and run the full entry point on an 8 MiB stack thread.
-    let handle = std::thread::Builder::new()
-        .name("tetherly-entry".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(run_main)?;
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("tetherly-entry thread panicked"))?
+    // Non-Windows platforms (macOS primary threads already have 8 MiB stack,
+    // and NSApplication::run + DispatchQueue::main REQUIRE the true OS main
+    // thread) invoke `run_main()` directly.
+    #[cfg(windows)]
+    {
+        let handle = std::thread::Builder::new()
+            .name("tetherly-entry".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_main)?;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("tetherly-entry thread panicked"))?
+    }
+    #[cfg(not(windows))]
+    {
+        run_main()
+    }
 }
 
 fn run_main() -> Result<()> {

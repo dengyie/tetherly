@@ -535,13 +535,18 @@ mod win {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC,
                 },
             },
         };
         unsafe {
-            let _ = SetCursorPos(px, py);
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            let sent = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if sent > 0 {
+                let mut actual = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut actual) != 0 && (actual.x, actual.y) != (px, py) {
+                    let _ = SetCursorPos(px, py);
+                }
+            }
         }
     }
 

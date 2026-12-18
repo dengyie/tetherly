@@ -85,15 +85,25 @@ impl Node {
     /// reverse anchor, and (when the local hook is live to reveal it on the
     /// next physical motion) hide the cursor until the local user moves.
     /// Returns the park point, or `None` when disabled.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn park_target_cursor_after_leave(
         &self,
         enabled: bool,
         screen: (i32, i32),
     ) -> Option<(i32, i32)> {
-        if !enabled || screen.0 <= 0 || screen.1 <= 0 {
+        self.park_target_cursor_after_leave_bounds(enabled, (0, 0, screen.0, screen.1))
+    }
+
+    pub(crate) fn park_target_cursor_after_leave_bounds(
+        &self,
+        enabled: bool,
+        bounds: (i32, i32, i32, i32),
+    ) -> Option<(i32, i32)> {
+        let (vx, vy, vw, vh) = bounds;
+        if !enabled || vw <= 0 || vh <= 0 {
             return None;
         }
-        let (cx, cy) = (screen.0 / 2, screen.1 / 2);
+        let (cx, cy) = (vx + vw / 2, vy + vh / 2);
         *self
             .shared
             .reverse_pinned_touch
@@ -121,9 +131,18 @@ impl Node {
     /// cursor 16px inward from the shared edge when the controller leaves so
     /// an optical sensor's zero-delta tick at `x=0` / `x=w-1` cannot open
     /// `reverse_pinned_touch` and steal control back without user movement.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn inset_target_cursor_after_leave(&self, screen: (i32, i32)) -> Option<(i32, i32)> {
+        self.inset_target_cursor_after_leave_bounds((0, 0, screen.0, screen.1))
+    }
+
+    pub(crate) fn inset_target_cursor_after_leave_bounds(
+        &self,
+        bounds: (i32, i32, i32, i32),
+    ) -> Option<(i32, i32)> {
         const INSET_PX: i32 = 16;
-        if screen.0 <= INSET_PX * 2 || screen.1 <= INSET_PX * 2 {
+        let (vx, vy, vw, vh) = bounds;
+        if vw <= INSET_PX * 2 || vh <= INSET_PX * 2 {
             return None;
         }
         *self
@@ -136,29 +155,29 @@ impl Node {
 
         let edge = self.shared.input_engine.lock().expect("engine").edge();
         let (sx, sy) = self.shared.input_sink.lock().expect("sink").cursor;
-        let (w, h) = screen;
         let (px, py) = (
-            Self::screen_units_to_px(sx, w.max(1) as u32),
-            Self::screen_units_to_px(sy, h.max(1) as u32),
+            Self::screen_units_to_px(sx, vw.max(1) as u32),
+            Self::screen_units_to_px(sy, vh.max(1) as u32),
         );
         let (nx, ny) = match edge {
             tetherly_core::ScreenEdge::Left if px < INSET_PX => (INSET_PX, py),
-            tetherly_core::ScreenEdge::Right if px >= w - INSET_PX => (w - 1 - INSET_PX, py),
+            tetherly_core::ScreenEdge::Right if px >= vw - INSET_PX => (vw - 1 - INSET_PX, py),
             tetherly_core::ScreenEdge::Top if py < INSET_PX => (px, INSET_PX),
-            tetherly_core::ScreenEdge::Bottom if py >= h - INSET_PX => (px, h - 1 - INSET_PX),
+            tetherly_core::ScreenEdge::Bottom if py >= vh - INSET_PX => (px, vh - 1 - INSET_PX),
             _ => return None,
         };
         let (usx, usy) = (
-            Self::px_to_screen_units(nx, w.max(1) as u32),
-            Self::px_to_screen_units(ny, h.max(1) as u32),
+            Self::px_to_screen_units(nx, vw.max(1) as u32),
+            Self::px_to_screen_units(ny, vh.max(1) as u32),
         );
         self.shared.input_sink.lock().expect("sink").cursor = (usx, usy);
+        let (wx, wy) = (vx + nx, vy + ny);
         self.trace_input(
             "target_inset",
-            format!("({px},{py})->({nx},{ny}) edge={edge}"),
+            format!("({},{})->({wx},{wy}) edge={edge}", vx + px, vy + py),
         );
-        crate::platform::warp_mouse_position(nx, ny);
-        Some((nx, ny))
+        crate::platform::warp_mouse_position(wx, wy);
+        Some((wx, wy))
     }
 
     /// Refresh physical activity timestamp without accumulating movement distance.
@@ -187,6 +206,39 @@ impl Node {
                 .config
                 .delay_ms as u64,
         )
+    }
+
+    pub(super) fn is_reverse_edge_blocked(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
+        if self.is_input_outbound_blocked() {
+            return true;
+        }
+        let corner_lock_px = self
+            .shared
+            .topology_layout
+            .lock()
+            .expect("topology_layout")
+            .config
+            .corner_lock_size_px;
+        let corner_lock_active = corner_lock_px > 0
+            && width > 0
+            && height > 0
+            && width.min(height) >= (corner_lock_px as i32).saturating_mul(3);
+        if corner_lock_active
+            && tetherly_core::TopologyValidator::is_in_corner_zone(
+                x,
+                y,
+                width as u32,
+                height as u32,
+                corner_lock_px,
+            )
+        {
+            return true;
+        }
+        let crossing_modifier = crate::store::CrossingModifier::from_u8(
+            self.shared.input_crossing_modifier.load(Ordering::Acquire),
+        );
+        crossing_modifier != crate::store::CrossingModifier::None
+            && !crate::platform::is_crossing_modifier_held(crossing_modifier)
     }
 
     /// Deskflow "switch at the shared edge" for the controlled side.
@@ -307,6 +359,16 @@ impl Node {
             tetherly_core::ScreenEdge::Top => target_y <= 0,
             tetherly_core::ScreenEdge::Left => target_x <= 0,
         };
+        if self.is_reverse_edge_blocked(x, y, width, height) {
+            *self.shared.reverse_arm_since.lock().expect("reverse_arm") = None;
+            *self.shared.reverse_last_tick.lock().expect("reverse_tick") = None;
+            *self
+                .shared
+                .reverse_pinned_touch
+                .lock()
+                .expect("reverse_pinned") = None;
+            return;
+        }
 
         // v0.2.33 local-owner fast path (controller parity): no controller
         // cursor is parked on this screen, so none of the parked-entry
@@ -481,7 +543,7 @@ impl Node {
             } else {
                 Self::REVERSE_DWELL_UNARMED_MS
             };
-            self.reverse_dwell_advance(now, delay_ms, pinned_at_clamp, x, y)
+            self.reverse_dwell_advance(now, delay_ms, pinned_at_clamp, (x, y), (width, height))
         };
         if !fired {
             return;
@@ -503,9 +565,11 @@ impl Node {
         now: std::time::Instant,
         delay_ms: u64,
         record_anchor: bool,
-        x: i32,
-        y: i32,
+        pos: (i32, i32),
+        size: (i32, i32),
     ) -> bool {
+        let (x, y) = pos;
+        let (width, height) = size;
         const TOUCH_GAP_MS: u64 = 150;
         // v0.2.27 zone gate (also covers the pinned heartbeat, which feeds
         // this same state machine): a Target session whose cursor never
@@ -552,7 +616,7 @@ impl Node {
                             .lock()
                             .expect("reverse_pinned");
                         if pinned.is_none() {
-                            *pinned = Some((now, x, y));
+                            *pinned = Some((now, x, y, width, height));
                             drop(pinned);
                             self.shared.reverse_dwell_wake.notify_one();
                         }
@@ -567,7 +631,7 @@ impl Node {
                             .shared
                             .reverse_pinned_touch
                             .lock()
-                            .expect("reverse_pinned") = Some((now, x, y));
+                            .expect("reverse_pinned") = Some((now, x, y, width, height));
                         self.shared.reverse_dwell_wake.notify_one();
                     }
                     false
@@ -584,7 +648,7 @@ impl Node {
                         .shared
                         .reverse_pinned_touch
                         .lock()
-                        .expect("reverse_pinned") = Some((now, x, y));
+                        .expect("reverse_pinned") = Some((now, x, y, width, height));
                     self.shared.reverse_dwell_wake.notify_one();
                 }
                 *arm = Some(now);
@@ -664,7 +728,7 @@ impl Node {
                     .reverse_pinned_touch
                     .lock()
                     .expect("reverse_pinned");
-                let Some((touched_at, ax, ay)) = anchor else {
+                let Some((touched_at, ax, ay, aw, ah)) = anchor else {
                     continue;
                 };
                 if now.duration_since(touched_at).as_millis() as u64 > PUSH_ABANDON_MS {
@@ -680,6 +744,16 @@ impl Node {
                 // Same role gate as maybe_auto_reverse: the heartbeat only
                 // exists to complete a Target-side reverse takeover.
                 if node.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+                    continue;
+                }
+                if node.is_reverse_edge_blocked(ax, ay, aw, ah) {
+                    *node.shared.reverse_arm_since.lock().expect("reverse_arm") = None;
+                    *node.shared.reverse_last_tick.lock().expect("reverse_tick") = None;
+                    *node
+                        .shared
+                        .reverse_pinned_touch
+                        .lock()
+                        .expect("reverse_pinned") = None;
                     continue;
                 }
                 // Cooldown gate mirrors the physical path.
@@ -703,7 +777,7 @@ impl Node {
                 // Anchor is NOT re-recorded from the heartbeat (record_anchor
                 // = false): the physical first-touch event owns the anchor;
                 // the heartbeat only advances the clock.
-                if node.reverse_dwell_advance(now, delay_ms, false, ax, ay) {
+                if node.reverse_dwell_advance(now, delay_ms, false, (ax, ay), (aw, ah)) {
                     let edge = {
                         let server = node.shared.input_engine.lock().expect("engine");
                         server.edge()
@@ -715,7 +789,7 @@ impl Node {
                         "reverse_heartbeat",
                         format!("pinned dwell done at ({ax},{ay}) local_owner={local_owner}"),
                     );
-                    node.fire_reverse_takeover(edge, ax, ay, 0, 0);
+                    node.fire_reverse_takeover(edge, ax, ay, aw, ah);
                 }
             }
         });

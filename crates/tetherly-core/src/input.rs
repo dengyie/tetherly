@@ -1102,13 +1102,19 @@ impl InputServer {
 
     /// Change the logical screen without resetting `seq`.
     pub fn resize(&mut self, width: i32, height: i32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h {
+            return;
+        }
+        self.width = w;
+        self.height = h;
         // The accumulator is denominated in `delta * SCREEN_UNITS /
-        // dimension`; keeping it across a dimension change would apply the
-        // old geometry's fraction against new normalization.
-        self.rem_frac_x = 0;
-        self.rem_frac_y = 0;
+        // dimension`; only invalidate it when falling back to local dimensions.
+        if self.remote_screen.is_none() {
+            self.rem_frac_x = 0;
+            self.rem_frac_y = 0;
+        }
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -1123,6 +1129,11 @@ impl InputServer {
 
     pub fn local_pos(&self) -> (i32, i32) {
         (self.x, self.y)
+    }
+
+    pub fn set_local_pos(&mut self, x: i32, y: i32) {
+        self.x = x.clamp(0, self.width.saturating_sub(1));
+        self.y = y.clamp(0, self.height.saturating_sub(1));
     }
 
     pub fn remote_pos(&self) -> (i32, i32) {
@@ -1401,6 +1412,7 @@ impl InputServer {
         self.rem_x = rem_x;
         self.rem_y = rem_y;
         self.seat = CursorSeat::Remote;
+        self.buttons_down = 0;
         self.remote_entered_at = Some(std::time::Instant::now());
         self.remote_peak_depth = 0;
         self.reset_stint_balance();
@@ -1448,10 +1460,7 @@ impl InputServer {
             let (delta_x, new_frac_x) = if dx != 0 {
                 let scaled = dx as i64 * SCREEN_UNITS as i64 * pct + self.rem_frac_x;
                 let d = (scaled / div_x) as i32;
-                let frac = scaled.rem_euclid(div_x);
-                // Sign-correct: rem_euclid is non-negative; keep the fraction
-                // alongside the direction it belongs to.
-                let frac = if scaled < 0 { frac - div_x } else { frac };
+                let frac = scaled % div_x;
                 (d, frac)
             } else {
                 (0, self.rem_frac_x)
@@ -1459,8 +1468,7 @@ impl InputServer {
             let (delta_y, new_frac_y) = if dy != 0 {
                 let scaled = dy as i64 * SCREEN_UNITS as i64 * pct + self.rem_frac_y;
                 let d = (scaled / div_y) as i32;
-                let frac = scaled.rem_euclid(div_y);
-                let frac = if scaled < 0 { frac - div_y } else { frac };
+                let frac = scaled % div_y;
                 (d, frac)
             } else {
                 (0, self.rem_frac_y)
@@ -1616,6 +1624,7 @@ impl InputServer {
                             max_toward: self.stint_max_toward,
                         });
                         self.seat = CursorSeat::Local;
+                        self.buttons_down = 0;
                         self.remote_interior = false;
                         self.far_push_accum = 0;
                         self.far_push_last = None;
@@ -1678,7 +1687,7 @@ impl InputServer {
 
         match self.edge {
             ScreenEdge::Right => {
-                if x >= self.width {
+                if x >= self.width && dx >= 0 {
                     return Some(self.enter_remote_on_edge(
                         ScreenEdge::Right,
                         self.width.saturating_sub(1),
@@ -1692,7 +1701,7 @@ impl InputServer {
                 }
             }
             ScreenEdge::Left => {
-                if x <= 0 || (x <= 4 && dx < 0) {
+                if (x <= 0 && dx <= 0) || (x <= 4 && dx < 0) {
                     return Some(self.enter_remote_on_edge(ScreenEdge::Left, 0, y_clamped));
                 }
                 if x >= self.width {
@@ -1924,6 +1933,10 @@ impl<S: InputSink> InputClient<S> {
 
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
     }
 
     /// Mouse buttons currently held by the controller on this screen
@@ -3748,5 +3761,122 @@ mod tests {
         cli.apply(dev_act).unwrap();
         assert_eq!(cli.sink().cursor, (4321, 8765));
         assert_eq!(cli.sink().applied.len(), 2);
+    }
+
+    #[test]
+    fn resize_unchanged_dims_or_remote_screen_preserves_fractional_carry() {
+        let mut srv = InputServer::new(1920, 1080);
+        srv.set_edge(ScreenEdge::Right);
+        // Sub-unit step on a 20000-wide peer: 1 px = 0.5 units.
+        srv.set_remote_screen(Some((20_000, 1080)));
+        assert_eq!(
+            srv.local_move_delta(1920, 540, 1, 0),
+            Some(ScreenEdge::Right)
+        );
+        let _ = srv.drain();
+        let (rx0, _) = srv.remote_pos();
+
+        // Accumulate 0.5 units (not enough to advance).
+        assert_eq!(srv.local_move_delta(960, 540, 1, 0), None);
+        assert_eq!(srv.remote_pos().0, rx0);
+
+        // Repeated resize with identical dimensions must NOT wipe rem_frac_x.
+        srv.resize(1920, 1080);
+        // Even changing local dims with remote_screen=Some(...) must keep rem_frac_x.
+        srv.resize(2560, 1440);
+        assert_eq!(srv.local_move_delta(960, 540, 1, 0), None);
+        assert_eq!(srv.remote_pos().0, rx0 + 1);
+
+        // When remote_screen is None, actual local dimension change clears rem_frac.
+        srv.set_remote_screen(None);
+        assert_eq!(srv.local_move_delta(960, 540, 1, 0), None);
+        // Same dims as set at line 3786 (`2560x1440`): must still preserve rem_frac_x.
+        srv.resize(2560, 1440);
+        assert_ne!(
+            srv.rem_frac_x, 0,
+            "unchanged dimensions must keep fractional carry"
+        );
+        // Actual dimension change when remote_screen=None clears rem_frac.
+        srv.resize(1280, 720);
+        assert_eq!(srv.rem_frac_x, 0);
+    }
+
+    #[test]
+    fn exact_negative_multiples_yield_zero_drift() {
+        let mut srv = InputServer::new(1000, 1000);
+        srv.set_edge(ScreenEdge::Right);
+        srv.set_remote_screen(Some((1000, 1000)));
+        assert_eq!(
+            srv.local_move_delta(1000, 500, 1, 0),
+            Some(ScreenEdge::Right)
+        );
+        let _ = srv.drain();
+        assert_eq!(srv.local_move_delta(500, 500, 50, 0), None);
+        let (rx0, ry0) = srv.remote_pos();
+
+        // Exact negative multiple: scaled = -1 * 10000 * 100 = -1_000_000, div = 100_000.
+        // Remainder must be 0 (previously rem_euclid - div yielded -div, causing -1 drift).
+        assert_eq!(srv.local_move_delta(500, 500, -1, -1), None);
+        assert_eq!(srv.rem_frac_x, 0);
+        assert_eq!(srv.rem_frac_y, 0);
+        assert_eq!(srv.remote_pos(), (rx0 - 10, ry0 - 10));
+
+        // Subsequent positive sub-multiple move must not suffer -1 carryover drift.
+        srv.set_remote_screen(Some((2000, 2000)));
+        assert_eq!(srv.local_move_delta(500, 500, -2, 0), None);
+        assert_eq!(srv.rem_frac_x, 0);
+        assert_eq!(srv.local_move_delta(500, 500, 1, 0), None);
+        assert_eq!(srv.remote_pos().0, rx0 - 10 - 10 + 5);
+    }
+
+    #[test]
+    fn buttons_down_clears_on_enter_and_sustained_push_return() {
+        let mut srv = InputServer::new(1920, 1080);
+        srv.set_edge(ScreenEdge::Right);
+        srv.note_button(BTN_LEFT, true);
+        assert_eq!(srv.buttons_down(), BTN_LEFT);
+        assert_eq!(
+            srv.local_move_delta(1920, 540, 2, 0),
+            Some(ScreenEdge::Right)
+        );
+        assert_eq!(
+            srv.buttons_down(),
+            0,
+            "enter_remote_on_edge must clear stale buttons_down"
+        );
+
+        // Move to interior, press button, then sustained-push return to local.
+        assert_eq!(srv.local_move_delta(960, 540, 100, 0), None);
+        srv.note_button(BTN_LEFT, true);
+        assert_eq!(srv.buttons_down(), BTN_LEFT);
+        assert_eq!(
+            srv.local_move_delta(960, 540, -300, 0),
+            Some(ScreenEdge::Right)
+        );
+        assert_eq!(srv.seat(), CursorSeat::Local);
+        assert_eq!(
+            srv.buttons_down(),
+            0,
+            "sustained-push return must clear buttons_down"
+        );
+    }
+
+    #[test]
+    fn right_and_left_inward_delta_does_not_cross() {
+        let mut right = InputServer::new(1920, 1080);
+        right.set_edge(ScreenEdge::Right);
+        assert_eq!(right.local_move_delta(1920, 540, -1, 0), None);
+        assert_eq!(right.seat(), CursorSeat::Local);
+        assert_eq!(
+            right.local_move_delta(1920, 540, 0, 0),
+            Some(ScreenEdge::Right)
+        );
+
+        let mut left = InputServer::new(1920, 1080);
+        left.set_edge(ScreenEdge::Left);
+        assert_eq!(left.local_move_delta(0, 540, 1, 0), None);
+        assert_eq!(left.local_move_delta(3, 540, 2, 0), None);
+        assert_eq!(left.seat(), CursorSeat::Local);
+        assert_eq!(left.local_move_delta(3, 540, -1, 0), Some(ScreenEdge::Left));
     }
 }

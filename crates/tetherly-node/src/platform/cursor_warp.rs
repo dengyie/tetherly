@@ -120,14 +120,31 @@ pub(super) fn cursor_owners() -> std::sync::MutexGuard<'static, DeskflowCursorOw
 // first event that lands on it before the engine ever sees it.
 // (Hook platforms only: Linux has no capture hooks and never warps.)
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) static PENDING_WARP_X: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(0);
+#[derive(Clone, Copy, Debug, Default)]
+struct WarpMarker {
+    valid: bool,
+    x: i32,
+    y: i32,
+    marked_at_ms: u64,
+    gen: u64,
+}
+
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) static PENDING_WARP_Y: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(0);
+static PENDING_WARP: std::sync::Mutex<WarpMarker> = std::sync::Mutex::new(WarpMarker {
+    valid: false,
+    x: 0,
+    y: 0,
+    marked_at_ms: 0,
+    gen: 0,
+});
+
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) static PENDING_WARP_VALID: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+fn lock_pending_warp() -> std::sync::MutexGuard<'static, WarpMarker> {
+    PENDING_WARP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 // §231: one echo slot on every platform. The macOS tap used to keep two
 // echo slots (Root-fix E3) and zero the deltas of the next four events
 // (Root-fix F) because it consumed CGEvent HID deltas, which span the warp
@@ -146,17 +163,22 @@ pub(super) static PENDING_WARP_VALID: std::sync::atomic::AtomicBool =
 // indistinguishable from a warp that delivered it.
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) const WARP_MARKER_MAX_AGE_MS: u64 = 250;
-#[cfg(any(windows, target_os = "macos"))]
-pub(super) static WARP_MARKED_AT_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn mark_pending_warp(x: i32, y: i32) {
-    use std::sync::atomic::Ordering;
-    PENDING_WARP_X.store(x, Ordering::SeqCst);
-    PENDING_WARP_Y.store(y, Ordering::SeqCst);
-    WARP_MARKED_AT_MS.store(now_mono_ms(), Ordering::SeqCst);
-    PENDING_WARP_VALID.store(true, Ordering::SeqCst);
+    let mut w = lock_pending_warp();
+    w.valid = true;
+    w.x = x;
+    w.y = y;
+    w.marked_at_ms = now_mono_ms();
+    w.gen = w.gen.wrapping_add(1);
+}
+
+#[cfg(all(any(windows, target_os = "macos"), test))]
+pub(super) fn clear_pending_warp() {
+    let mut w = lock_pending_warp();
+    w.valid = false;
+    w.marked_at_ms = 0;
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -166,40 +188,50 @@ pub(super) fn now_mono_ms() -> u64 {
     origin.elapsed().as_millis() as u64 + 1
 }
 
-/// True while the warp marker is still fresh. A
+/// True while a pending warp marker is valid and still fresh. A
 /// marker older than [`WARP_MARKER_MAX_AGE_MS`] is dropped on read: its
 /// events never surfaced (lost or tap disabled), so letting the counters hang
 /// could swallow a later real event that lands on the warp target.
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn warp_marker_fresh() -> bool {
-    use std::sync::atomic::Ordering;
-    let marked = WARP_MARKED_AT_MS.load(Ordering::SeqCst);
-    if marked == 0 {
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn warp_marker_fresh() -> bool {
+    let mut w = lock_pending_warp();
+    if !w.valid || w.marked_at_ms == 0 {
         return false;
     }
-    now_mono_ms().saturating_sub(marked) <= WARP_MARKER_MAX_AGE_MS
+    if now_mono_ms().saturating_sub(w.marked_at_ms) <= WARP_MARKER_MAX_AGE_MS {
+        true
+    } else {
+        w.valid = false;
+        false
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn warp_marker_fresh() -> bool {
+    false
 }
 
 /// Returns true when the given hook position is the echo of the pending
 /// programmatic warp (and consumes one pending echo slot).
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn take_warp_echo(x: i32, y: i32) -> bool {
-    use std::sync::atomic::Ordering;
-    if !PENDING_WARP_VALID.load(Ordering::SeqCst) {
+    let mut w = lock_pending_warp();
+    if !w.valid {
         return false;
     }
     // Expired marker: its events never surfaced (tap disabled, events lost,
     // SetCursorPos failed, or the echo eaten by another LL hook). Drop the
     // whole marker instead of letting a stale echo slot eat a future REAL
     // event that happens to land on the warp target.
-    if !warp_marker_fresh() {
-        PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+    if w.marked_at_ms == 0 || now_mono_ms().saturating_sub(w.marked_at_ms) > WARP_MARKER_MAX_AGE_MS
+    {
+        w.valid = false;
         return false;
     }
-    let wx = PENDING_WARP_X.load(Ordering::SeqCst);
-    let wy = PENDING_WARP_Y.load(Ordering::SeqCst);
-    if (x - wx).abs() <= 2 && (y - wy).abs() <= 2 {
-        PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+    if (x - w.x).abs() <= 2 && (y - w.y).abs() <= 2 {
+        w.valid = false;
         return true;
     }
     false
@@ -213,7 +245,7 @@ pub(super) fn take_warp_echo(x: i32, y: i32) -> bool {
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) mod hook_move_state {
     thread_local! {
-        static LAST_MOVE_POS: std::cell::RefCell<Option<(i32, i32)>> =
+        static LAST_MOVE_STATE: std::cell::RefCell<Option<(i32, i32, u64)>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -226,7 +258,8 @@ pub(super) mod hook_move_state {
     /// hazard of the anchored baseline is covered by `hook_delta_is_bogus`.
     pub(in crate::platform) fn take_warp_echo_reset_baseline(x: i32, y: i32) -> bool {
         if super::take_warp_echo(x, y) {
-            LAST_MOVE_POS.with(|p| *p.borrow_mut() = Some((x, y)));
+            let cur_epoch = super::super::keymap_display::cursor_baseline_epoch();
+            LAST_MOVE_STATE.with(|p| *p.borrow_mut() = Some((x, y, cur_epoch)));
             true
         } else {
             false
@@ -237,31 +270,36 @@ pub(super) mod hook_move_state {
     /// without injecting a synthetic `MouseMoved` echo into `HIDEventTap`.
     /// When the user moves during/right after a large warp (`|wx - lx| > 32` or
     /// `|wy - ly| > 32`), the next real event lands near `(wx, wy)` rather than
-    /// on it; this consumes the pending warp, re-anchors `LAST_MOVE_POS` at
+    /// on it; this consumes the pending warp, re-anchors `LAST_MOVE_STATE` at
     /// `(x, y)`, and returns the hand displacement from the warp target
     /// `(x - wx, y - wy)` instead of a spurious teleport delta from `(lx, ly)`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(in crate::platform) fn consume_silent_warp_delta(x: i32, y: i32) -> Option<(i32, i32)> {
-        use std::sync::atomic::Ordering;
-        if !super::PENDING_WARP_VALID.load(Ordering::SeqCst) {
-            return None;
-        }
-        if !super::warp_marker_fresh() {
-            super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
-            return None;
-        }
-        let wx = super::PENDING_WARP_X.load(Ordering::SeqCst);
-        let wy = super::PENDING_WARP_Y.load(Ordering::SeqCst);
-        LAST_MOVE_POS.with(|p| {
-            let mut p = p.borrow_mut();
-            let (lx, ly) = (*p)?;
-            let warp_jump_x = (wx - lx).abs();
-            let warp_jump_y = (wy - ly).abs();
+        let snap = {
+            let mut w = super::lock_pending_warp();
+            if !w.valid {
+                return None;
+            }
+            if w.marked_at_ms == 0
+                || super::now_mono_ms().saturating_sub(w.marked_at_ms)
+                    > super::WARP_MARKER_MAX_AGE_MS
+            {
+                w.valid = false;
+                return None;
+            }
+            *w
+        };
+        let cur_epoch = super::super::keymap_display::cursor_baseline_epoch();
+        let delta = LAST_MOVE_STATE.with(|p| {
+            let mut state = p.borrow_mut();
+            let (lx, ly, _) = (*state)?;
+            let warp_jump_x = (snap.x - lx).abs();
+            let warp_jump_y = (snap.y - ly).abs();
             if warp_jump_x <= 32 && warp_jump_y <= 32 {
                 return None;
             }
-            let dx_warp = x - wx;
-            let dy_warp = y - wy;
+            let dx_warp = x - snap.x;
+            let dy_warp = y - snap.y;
             let dx_last = x - lx;
             let dy_last = y - ly;
             let dist_warp = dx_warp.abs().saturating_add(dy_warp.abs());
@@ -271,23 +309,36 @@ pub(super) mod hook_move_state {
                 && dist_warp < dist_last
                 && (dx_last.abs() >= warp_jump_x / 2 || dy_last.abs() >= warp_jump_y / 2)
             {
-                super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
-                *p = Some((x, y));
+                *state = Some((x, y, cur_epoch));
                 Some((dx_warp, dy_warp))
             } else {
                 None
             }
-        })
+        });
+        if delta.is_some() {
+            let mut w = super::lock_pending_warp();
+            if w.valid && w.gen == snap.gen {
+                w.valid = false;
+            }
+        }
+        delta
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(in crate::platform) fn has_baseline() -> bool {
-        LAST_MOVE_POS.with(|p| p.borrow().is_some())
+        let cur_epoch = super::super::keymap_display::cursor_baseline_epoch();
+        LAST_MOVE_STATE.with(|p| matches!(*p.borrow(), Some((_, _, ep)) if ep == cur_epoch))
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(in crate::platform) fn clear_baseline() {
-        LAST_MOVE_POS.with(|p| *p.borrow_mut() = None);
+        LAST_MOVE_STATE.with(|p| *p.borrow_mut() = None);
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(in crate::platform) fn anchor(x: i32, y: i32) {
+        let cur_epoch = super::super::keymap_display::cursor_baseline_epoch();
+        LAST_MOVE_STATE.with(|p| *p.borrow_mut() = Some((x, y, cur_epoch)));
     }
 
     /// Derive the (dx, dy) of a move to (x, y) and advance the baseline to
@@ -297,23 +348,26 @@ pub(super) mod hook_move_state {
     /// even when the OS clamps the cursor at a screen edge. Differencing
     /// consecutive proposals instead turns a held edge push into a sawtooth
     /// (+3, -1, +2 …; production v0.2.54 reverse lag). Without `cur` the
-    /// previous hook position is the baseline (cold start: no motion).
+    /// previous hook position is the baseline (cold start or invalidated
+    /// epoch: no motion).
     pub(in crate::platform) fn advance(x: i32, y: i32, cur: Option<(i32, i32)>) -> (i32, i32) {
-        LAST_MOVE_POS.with(|p| {
+        let cur_epoch = super::super::keymap_display::cursor_baseline_epoch();
+        LAST_MOVE_STATE.with(|p| {
             let mut p = p.borrow_mut();
-            let (dx, dy) = match (cur, *p) {
+            let valid_prev = p.and_then(|(lx, ly, ep)| (ep == cur_epoch).then_some((lx, ly)));
+            let (dx, dy) = match (cur, valid_prev) {
                 (Some((cx, cy)), _) => (x - cx, y - cy),
                 (None, Some((lx, ly))) => (x - lx, y - ly),
                 (None, None) => (0, 0),
             };
-            *p = Some((x, y));
+            *p = Some((x, y, cur_epoch));
             (dx, dy)
         })
     }
 }
 
 /// Test-only serialization of the process-global warp marker state. The
-/// warp-echo unit tests touch `PENDING_WARP_*` statics that production
+/// warp-echo unit tests touch `PENDING_WARP` that production
 /// serializes on the single hook thread; under parallel `cargo test` two
 /// such tests can interleave mark/take pairs and steal each other's echo
 /// slots (observed once as a flaky `edge_park_recenter` failure). Holding
@@ -378,7 +432,8 @@ pub fn maybe_rehide_captured_cursor() -> Option<u64> {
         return None;
     }
     REHIDE_CHECKED_AT_MS.store(now, Ordering::Relaxed);
-    if !cursor_owners().holds(CursorHideOwner::Capture) {
+    let owners = cursor_owners();
+    if !owners.holds(CursorHideOwner::Capture) {
         return None;
     }
     // SAFETY: plain CoreGraphics cursor queries/ops on the main display.
@@ -416,6 +471,7 @@ pub fn warp_mouse_position(x: i32, y: i32) {
         x: x as f64,
         y: y as f64,
     };
+    super::keymap_display::bump_cursor_baseline_epoch();
     mark_pending_warp(x, y);
     unsafe {
         let _ = CGWarpMouseCursorPosition(point);
@@ -526,25 +582,22 @@ pub(super) fn apply_cursor_op(op: CursorOp) {
 
 #[cfg(target_os = "macos")]
 pub fn set_mouse_cursor_associated(associated: bool) {
+    let mut owners = cursor_owners();
     enable_background_cursor_ops();
     if !associated {
         // Deskflow OSXScreen::leave (primary):
-        // 1. Blank NSCursor before anything moves, then the shield windows
-        //    (NSScreenSaverWindowLevel, ignoresMouseEvents: NO) so no app
+        // 1. Show the shield windows (NSPanel at NSScreenSaverWindowLevel,
+        //    ignoresMouseEvents: NO) and blank NSCursor so no app
         //    underneath can restore a cursor shape on hover.
-        cursor_shield::set_blank_cursor_now();
         cursor_shield::show_cursor_shields();
+        cursor_shield::set_blank_cursor_now();
 
         // 2. hideCursor(): the capture owner takes over from an idle hide
         //    without stacking a second system hide.
-        let (op, newly_captured) = {
-            let mut owners = cursor_owners();
-            let newly = !owners.holds(CursorHideOwner::Capture);
-            let op = owners.acquire(CursorHideOwner::Capture);
-            let _ = owners.release(CursorHideOwner::Idle);
-            IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
-            (op, newly)
-        };
+        let newly_captured = !owners.holds(CursorHideOwner::Capture);
+        let op = owners.acquire(CursorHideOwner::Capture);
+        let _ = owners.release(CursorHideOwner::Idle);
+        IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
         apply_cursor_op(op);
         if newly_captured {
             cursor_shield::hide_appkit_cursor();
@@ -575,12 +628,15 @@ pub fn set_mouse_cursor_associated(associated: bool) {
         cursor_shield::hide_cursor_shields();
 
         // 2. showCursor() once both owners are gone.
-        let (op, was_captured) = {
-            let mut owners = cursor_owners();
-            let was = owners.holds(CursorHideOwner::Capture);
-            let _ = owners.release(CursorHideOwner::Idle);
-            IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
-            (owners.release(CursorHideOwner::Capture), was)
+        let was_hidden = owners.hidden();
+        let was_captured = owners.holds(CursorHideOwner::Capture);
+        let _ = owners.release(CursorHideOwner::Idle);
+        let _ = owners.release(CursorHideOwner::Capture);
+        IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+        let op = if was_hidden && !owners.hidden() {
+            CursorOp::Show
+        } else {
+            CursorOp::None
         };
         apply_cursor_op(op);
         if was_captured {
@@ -607,12 +663,9 @@ pub fn set_mouse_cursor_associated(_associated: bool) {}
 /// capture already holds the cursor hidden.
 #[cfg(target_os = "macos")]
 pub fn hide_cursor_until_local_motion() {
-    let op = {
-        let mut owners = cursor_owners();
-        let op = owners.acquire(CursorHideOwner::Idle);
-        IDLE_CURSOR_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
-        op
-    };
+    let mut owners = cursor_owners();
+    let op = owners.acquire(CursorHideOwner::Idle);
+    IDLE_CURSOR_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
     apply_cursor_op(op);
 }
 
@@ -623,12 +676,12 @@ pub fn reveal_idle_hidden_cursor() {
     if !IDLE_CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let op = {
-        let mut owners = cursor_owners();
-        let op = owners.release(CursorHideOwner::Idle);
-        IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
-        op
-    };
+    let mut owners = cursor_owners();
+    if !IDLE_CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let op = owners.release(CursorHideOwner::Idle);
+    IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
     apply_cursor_op(op);
 }
 
@@ -666,6 +719,7 @@ pub fn restore_arrow_cursor() {
 #[cfg(windows)]
 pub fn warp_mouse_position(x: i32, y: i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    super::keymap_display::bump_cursor_baseline_epoch();
     mark_pending_warp(x, y);
     unsafe {
         let _ = SetCursorPos(x, y);
@@ -692,8 +746,9 @@ pub(crate) fn roaming_recenter_target(width: i32, height: i32) -> (i32, i32) {
 
 /// Whether macOS roaming capture should recenter the hidden cursor toward
 /// `(rx, ry)` on a `(w, h)` display. Uses a widened deadband (keeping a
-/// bounded edge margin of `32..=96` px from screen borders) so long
-/// paragraph drags rarely trigger mid-drag `CGWarpMouseCursorPosition` warps.
+/// bounded edge margin of `24..=40` px from screen borders) so long
+/// paragraph drags rarely trigger mid-drag `CGWarpMouseCursorPosition` warps
+/// while staying strictly outside `hook_delta_is_bogus`'s bogus zone.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn mac_roaming_recenter_needed(
     x: i32,
@@ -705,8 +760,8 @@ pub(crate) fn mac_roaming_recenter_needed(
 ) -> bool {
     let half_w = (w.max(1) / 2).max(1);
     let half_h = (h.max(1) / 2).max(1);
-    let margin_x = (half_w / 4).clamp(32, 96).min(half_w.saturating_sub(1));
-    let margin_y = (half_h / 4).clamp(32, 96).min(half_h.saturating_sub(1));
+    let margin_x = (half_w / 10).clamp(24, 40).min(half_w.saturating_sub(1));
+    let margin_y = (half_h / 10).clamp(24, 40).min(half_h.saturating_sub(1));
     let limit_x = (half_w - margin_x).max(w / 4);
     let limit_y = (half_h - margin_y).max(h / 4);
     (x - rx).abs() > limit_x || (y - ry).abs() > limit_y
@@ -976,6 +1031,8 @@ pub(crate) mod system_cursor {
             fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
         }
 
+        WANT_HIDDEN.store(false, Ordering::SeqCst);
+        PROBE_SUPPRESS_COUNT.store(0, Ordering::SeqCst);
         SHIELD_THREAD_ID.store(0, Ordering::SeqCst);
         let hwnd = SHIELD_HWND.swap(0, Ordering::SeqCst);
         if hwnd != 0 {
@@ -1002,7 +1059,7 @@ pub(crate) mod system_cursor {
             return;
         }
         unsafe {
-            if GetCurrentThreadId() == SHIELD_THREAD_ID.load(Ordering::SeqCst) {
+            if synchronous && GetCurrentThreadId() == SHIELD_THREAD_ID.load(Ordering::SeqCst) {
                 sync_shield_window_on_hook_thread(hwnd as *mut _);
                 return;
             }
@@ -1049,11 +1106,12 @@ pub(crate) mod system_cursor {
     }
 
     /// Hide the transparent cursor shield and hand cursor ownership back to
-    /// the desktop windows. `_force` is kept for API parity across targets.
+    /// the desktop windows. When `force` is true, syncs even if `WANT_HIDDEN`
+    /// was already false.
     #[cfg(windows)]
-    pub fn restore(_force: bool) {
+    pub fn restore(force: bool) {
         use std::sync::atomic::Ordering;
-        if WANT_HIDDEN.swap(false, Ordering::SeqCst) {
+        if WANT_HIDDEN.swap(false, Ordering::SeqCst) || force {
             tracing::debug!("system_cursor: shield hidden");
             request_shield_sync(true);
         }

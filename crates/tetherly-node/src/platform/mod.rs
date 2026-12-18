@@ -38,6 +38,8 @@ pub(crate) use cursor_warp::mac_roaming_recenter_needed;
 pub(crate) use cursor_warp::roaming_recenter_target;
 #[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use cursor_warp::system_cursor;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+pub(crate) use cursor_warp::warp_marker_fresh;
 #[cfg(any(target_os = "macos", test))]
 #[allow(unused_imports)]
 pub(crate) use cursor_warp::CursorHideOwner;
@@ -63,6 +65,9 @@ pub(crate) use keymap_display::xbutton_mask;
 #[allow(unused_imports)]
 pub(crate) use keymap_display::WHEEL_DELTA;
 pub use keymap_display::*;
+#[allow(unused_imports)]
+pub(crate) use keymap_display::{bump_cursor_baseline_epoch, cursor_baseline_epoch};
+pub use keymap_display::{cached_virtual_desktop_bounds, virtual_desktop_bounds};
 mod hooks_win;
 pub use hooks_win::*;
 mod hooks_mac;

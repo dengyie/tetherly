@@ -490,21 +490,14 @@ impl Node {
                 None => (false, false, None),
             }
         };
-        let (tunnel_role, tunnel_ctrl_peer) = {
+        let (tunnel_role, tunnel_peer) = {
             let guard = self
                 .shared
                 .active_input_tunnel
                 .lock()
                 .expect("active_input_tunnel");
             match guard.as_ref() {
-                Some(s) => (
-                    Some(s.role),
-                    if s.role == tetherly_core::InputTunnelRole::Controller {
-                        Some(s.peer_id.clone())
-                    } else {
-                        None
-                    },
-                ),
+                Some(s) => (Some(s.role), Some(s.peer_id.clone())),
                 None => (None, None),
             }
         };
@@ -545,8 +538,26 @@ impl Node {
                 .reverse_move_accum_px
                 .store(accum, Ordering::SeqCst);
             *self.shared.reverse_last_move.lock().expect("reverse_move") = Some(now);
-            self.maybe_auto_reverse(x, y, dx, dy, width, height);
-            return Ok((None, self.input_engine_seat()));
+
+            // Multi-neighbor hub fix: when acting as Target AND local owner
+            // (already took over local pointer), do not trap the user inside
+            // maybe_auto_reverse if moving toward a DIFFERENT live neighbor edge.
+            let reverse_local_owner = self
+                .shared
+                .reverse_local_owner
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let switch_to_other_neighbor = reverse_local_owner
+                && self.policy_edge_str().is_none()
+                && !self.is_input_outbound_blocked()
+                && self
+                    .approaching_topology_neighbor(x, y, dx, dy, width, height)
+                    .is_some_and(|(_, p)| tunnel_peer.as_deref() != Some(p.as_str()));
+            if switch_to_other_neighbor {
+                self.reset_reverse_arming_state();
+            } else {
+                self.maybe_auto_reverse(x, y, dx, dy, width, height);
+                return Ok((None, self.input_engine_seat()));
+            }
         }
         // Guard: If the network input channel is not connected and we are not in grace period, never allow crossing into Remote seat.
         let in_grace = {
@@ -557,8 +568,8 @@ impl Node {
                 .expect("deadline");
             dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
         };
-        let engine_seat_before = self.input_engine_seat();
-        if engine_seat_before == CursorSeat::Local && self.is_input_outbound_blocked() {
+        let seat_before_guards = self.input_engine_seat();
+        if seat_before_guards == CursorSeat::Local && self.is_input_outbound_blocked() {
             return Ok((None, CursorSeat::Local));
         }
         let policy_edge = self.policy_edge_str();
@@ -567,7 +578,7 @@ impl Node {
         // whichever live neighbor edge `(x, y)` is approaching.
         if !in_grace
             && !session_drives_this_node_ctrl
-            && engine_seat_before == CursorSeat::Local
+            && seat_before_guards == CursorSeat::Local
             && policy_edge.is_none()
         {
             if let Some((approach_edge, approach_peer)) =
@@ -578,7 +589,7 @@ impl Node {
                     .preferred_roam_target
                     .lock()
                     .expect("preferred_roam_target") = Some((approach_edge, approach_peer.clone()));
-                let tunnel_other = tunnel_ctrl_peer
+                let tunnel_other = tunnel_peer
                     .as_deref()
                     .is_some_and(|p| p != approach_peer.as_str());
                 let chan_other = self
@@ -602,9 +613,7 @@ impl Node {
                         if let Some(handle) = rt {
                             let node = self.clone_handle();
                             handle.spawn(async move {
-                                if node.active_tunnel_role()
-                                    == Some(tetherly_core::InputTunnelRole::Controller)
-                                {
+                                if node.active_tunnel_role().is_some() {
                                     let _ = node
                                         .input_tunnel_release(Some("switching topology edge"))
                                         .await;
@@ -755,7 +764,7 @@ impl Node {
         }
 
         let current_peer = self.shared.input_peer.lock().expect("input_peer").clone();
-        let current_remote_masks = if engine_seat_before == CursorSeat::Remote {
+        let current_remote_masks = if seat_before_guards == CursorSeat::Remote {
             current_peer.as_ref().map(|p| self.remote_topology_masks(p))
         } else {
             None
@@ -766,8 +775,19 @@ impl Node {
                 .input_crossing_modifier
                 .load(std::sync::atomic::Ordering::Acquire),
         );
-        let (edge, remote_hop, mut events, current_seat, local_pos, lmb_down, _active_edge) = {
+        let (
+            edge,
+            remote_hop,
+            mut events,
+            engine_seat_before,
+            current_seat,
+            local_pos,
+            rem_pos_after,
+            lmb_down,
+            active_edge,
+        ) = {
             let mut server = self.shared.input_engine.lock().expect("engine");
+            let engine_seat_before = server.seat();
             server.resize(width, height);
             let layout = self.shared.topology_layout.lock().expect("topology_layout");
             let policy_edge_opt = policy_edge.as_deref().and_then(|e| {
@@ -837,18 +857,23 @@ impl Node {
             }
             let (target_x, target_y) = match active_edge {
                 tetherly_core::ScreenEdge::Right
-                    if x >= width.saturating_sub(2) || (x >= width.saturating_sub(8) && dx > 0) =>
+                    if (x >= width.saturating_sub(2) && dx >= 0)
+                        || (x >= width.saturating_sub(8) && dx > 0) =>
                 {
                     (width, y)
                 }
                 tetherly_core::ScreenEdge::Bottom
-                    if y >= height.saturating_sub(2)
+                    if (y >= height.saturating_sub(2) && dy >= 0)
                         || (y >= height.saturating_sub(8) && dy > 0) =>
                 {
                     (x, height)
                 }
-                tetherly_core::ScreenEdge::Top if y <= 2 || (y <= 8 && dy < 0) => (x, 0),
-                tetherly_core::ScreenEdge::Left if x <= 2 || (x <= 8 && dx < 0) => (0, y),
+                tetherly_core::ScreenEdge::Top if (y <= 2 && dy <= 0) || (y <= 8 && dy < 0) => {
+                    (x, 0)
+                }
+                tetherly_core::ScreenEdge::Left if (x <= 2 && dx <= 0) || (x <= 8 && dx < 0) => {
+                    (0, y)
+                }
                 _ => (x, y),
             };
             let near_active_edge = match active_edge {
@@ -926,8 +951,10 @@ impl Node {
                 edge,
                 remote_hop,
                 server.drain(),
+                engine_seat_before,
                 server.seat(),
                 server.local_pos(),
+                server.remote_pos(),
                 (server.buttons_down() & tetherly_core::BTN_LEFT) != 0,
                 active_edge,
             )
@@ -945,8 +972,12 @@ impl Node {
             return Ok((edge, self.input_engine_seat()));
         }
 
+        let entered_remote =
+            engine_seat_before != CursorSeat::Remote && current_seat == CursorSeat::Remote;
+        let exited_remote =
+            engine_seat_before == CursorSeat::Remote && current_seat == CursorSeat::Local;
         let prev_seat = *self.shared.input_seat.lock().expect("seat");
-        if current_seat == CursorSeat::Remote && prev_seat != Some(CursorSeat::Remote) {
+        if entered_remote {
             // Configure exact remote exit masks, return edges, and proportional
             // offset mapping immediately upon entering Remote so multi-hop works
             // from the very first motion event.
@@ -954,7 +985,7 @@ impl Node {
                 .clone()
                 .or_else(|| self.configured_roaming_target().map(|(id, _)| id))
             {
-                let crossed = edge.unwrap_or(_active_edge);
+                let crossed = edge.unwrap_or(active_edge);
                 let crossed_display: DisplayEdge = crossed.into();
                 let (local_display, neighbor_opt) = {
                     let layout = self.shared.topology_layout.lock().expect("topology_layout");
@@ -1019,7 +1050,7 @@ impl Node {
             }
         }
         if current_seat == CursorSeat::Remote {
-            if prev_seat != Some(CursorSeat::Remote) {
+            if entered_remote {
                 // Deskflow OSXScreen::leave & MSWindowsComputer::leave
                 // alignment — park the physical cursor at screen CENTER on
                 // entering Remote, on every platform:
@@ -1036,9 +1067,10 @@ impl Node {
                 // 3) Warp BEFORE arming input capture / dissociating — but
                 //    on Windows hide the system cursors FIRST (v0.2.33), or
                 //    the arrow paints at center for the ~6ms the hide takes.
+                let (pw, ph) = crate::platform::cached_screen_size();
                 self.enter_remote_seat_capture(
-                    width / 2,
-                    height / 2,
+                    pw.max(1) / 2,
+                    ph.max(1) / 2,
                     Self::CURSOR_HIDE_AROUND_WARPS,
                 );
             } else if !self.is_keyboard_armed() {
@@ -1055,13 +1087,23 @@ impl Node {
                     .expect("deadline");
                 dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
             };
-            if !in_grace {
-                if self.input_engine_seat() == CursorSeat::Remote {
-                    // Transient, NOT a session end: a pending takeover's
-                    // pre-armed grant must survive (CI m3_11).
-                    self.rescue_seat_to_local(false);
+            let is_channel_loss =
+                !self.input_channel_open_sync() || e.to_string().contains("closed");
+            if is_channel_loss {
+                if !in_grace {
+                    if self.input_engine_seat() == CursorSeat::Remote {
+                        // Transient, NOT a session end: a pending takeover's
+                        // pre-armed grant must survive (CI m3_11).
+                        self.rescue_seat_to_local(false);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            } else {
+                tracing::warn!(%e, "input queue full on drive_delta; keeping seat");
+                if !in_grace && entered_remote && self.input_engine_seat() == CursorSeat::Remote {
+                    self.rescue_seat_to_local(false);
+                    return Err(e);
+                }
             }
         }
 
@@ -1091,43 +1133,94 @@ impl Node {
                 ),
             );
             self.emit(UiEvent::input_seat_changed(seat_str, true, peer));
-            if current_seat == CursorSeat::Local {
-                // The roaming control stint is over (sustained-push return);
-                // the tunnel grant must die with it or the stale Target role
-                // hijacks every local mouse event into the reverse-arming
-                // branch and the normal edge crossing never runs again
-                // (production 2026-11-11).
-                //
-                // ONLY a stint this node STARTED with its own drive-path
-                // crossing counts. While being controlled, the target's
-                // engine also sits in Remote (`resume_remote`), and the
-                // takeover attach opens the outbound channel before the resp
-                // lands — an engine oscillation there passed the channel
-                // check and killed the just-pre-armed grant (CI m3_11
-                // 2026-11-11: "roaming returned to local seat" right after
-                // "attach: pre-armed").
-                let own_stint = self
-                    .shared
-                    .roaming_own_crossing
-                    .swap(false, std::sync::atomic::Ordering::SeqCst);
-                let release_grant = own_stint && self.input_channel_open_sync();
-                self.end_remote_roaming_stint(
-                    local_pos.0,
-                    local_pos.1,
-                    release_grant,
-                    Self::CURSOR_HIDE_AROUND_WARPS,
-                );
-            } else {
-                // The drive path crossed INTO remote roaming: this node
-                // started a controller stint with its own edge crossing.
-                // Marks the engine return as a genuine stint end.
-                self.shared
-                    .roaming_own_crossing
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                // Becoming the controlled side: reset the push-back arming so
-                // the next reverse takeover needs a fresh deliberate push.
-                self.reset_reverse_arming_state();
+        }
+
+        if exited_remote {
+            // The roaming control stint is over (sustained-push return);
+            // the tunnel grant must die with it or the stale Target role
+            // hijacks every local mouse event into the reverse-arming
+            // branch and the normal edge crossing never runs again
+            // (production 2026-11-11).
+            //
+            // ONLY a stint this node STARTED with its own drive-path
+            // crossing counts. While being controlled, the target's
+            // engine also sits in Remote (`resume_remote`), and the
+            // takeover attach opens the outbound channel before the resp
+            // lands — an engine oscillation there passed the channel
+            // check and killed the just-pre-armed grant (CI m3_11
+            // 2026-11-11: "roaming returned to local seat" right after
+            // "attach: pre-armed").
+            *self.shared.input_wheel_rem.lock().expect("wheel_rem") = (0.0, 0.0);
+            let mut return_pos = local_pos;
+            let crossed = edge.unwrap_or(active_edge);
+            let crossed_display: DisplayEdge = crossed.into();
+            let (local_display, neighbor_opt) = {
+                let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                (
+                    layout.display,
+                    layout.neighbors.get(&crossed_display).cloned(),
+                )
+            };
+            if let Some(n) = neighbor_opt {
+                if n.offset != 0 || n.peer_edge != crossed_display.opposite() {
+                    let remote_display = self
+                        .shared
+                        .peer_topologies
+                        .lock()
+                        .expect("peer_topologies")
+                        .get(&n.peer_id)
+                        .map(|p| p.display);
+                    if let Some(rd) = remote_display {
+                        let (ex, ey) = map_edge_exit_to_entry(
+                            &rd,
+                            n.peer_edge,
+                            (
+                                Self::screen_units_to_px(rem_pos_after.0, rd.width),
+                                Self::screen_units_to_px(rem_pos_after.1, rd.height),
+                            ),
+                            &local_display,
+                            crossed_display,
+                            -n.offset,
+                        );
+                        let (lx, ly) = match crossed {
+                            tetherly_core::ScreenEdge::Left | tetherly_core::ScreenEdge::Right => {
+                                (return_pos.0, ey.clamp(0, height.saturating_sub(1)))
+                            }
+                            tetherly_core::ScreenEdge::Top | tetherly_core::ScreenEdge::Bottom => {
+                                (ex.clamp(0, width.saturating_sub(1)), return_pos.1)
+                            }
+                        };
+                        return_pos = (lx, ly);
+                        self.shared
+                            .input_engine
+                            .lock()
+                            .expect("engine")
+                            .set_local_pos(lx, ly);
+                    }
+                }
             }
+            let own_stint = self
+                .shared
+                .roaming_own_crossing
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            let release_grant = own_stint && self.input_channel_open_sync();
+            self.end_remote_roaming_stint(
+                return_pos.0,
+                return_pos.1,
+                release_grant,
+                Self::CURSOR_HIDE_AROUND_WARPS,
+            );
+        } else if entered_remote {
+            // The drive path crossed INTO remote roaming: this node
+            // started a controller stint with its own edge crossing.
+            // Marks the engine return as a genuine stint end.
+            *self.shared.input_wheel_rem.lock().expect("wheel_rem") = (0.0, 0.0);
+            self.shared
+                .roaming_own_crossing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Becoming the controlled side: reset the push-back arming so
+            // the next reverse takeover needs a fresh deliberate push.
+            self.reset_reverse_arming_state();
         }
         // Activity accounting moved into `send_input_events` so every input
         // kind (not just mouse moves) counts as operator activity.
@@ -1294,6 +1387,9 @@ impl Node {
                         events.extend(ups.iter().enumerate().map(|(i, s)| {
                             InputEvent::key(commit_base + i as u64, s.code, s.down, 0)
                         }));
+                        if let Some(last) = events.last() {
+                            server.note_seq(last.seq);
+                        }
                     }
                     let (steps, advanced) =
                         tetherly_core::gesture_map::sticky_chord_steps(&mut chord, action, now_ms);
@@ -1322,6 +1418,9 @@ impl Node {
                         events.extend(ups.iter().enumerate().map(|(i, s)| {
                             InputEvent::key(commit_base + i as u64, s.code, s.down, 0)
                         }));
+                        if let Some(last) = events.last() {
+                            server.note_seq(last.seq);
+                        }
                     }
                     let steps = map.sequence_for(gesture, &target_platform);
                     let base = server.next_seq();
@@ -1473,23 +1572,23 @@ impl Node {
 
     /// Push a physical wheel observation to the remote seat.
     pub fn drive_input_wheel(&self, dx: i16, dy: i16) -> Result<(), CoreError> {
+        let speed = self.policy_wheel_speed();
         let events = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             if server.seat() != CursorSeat::Remote {
                 return Ok(());
             }
             self.note_reverse_physical_activity();
-            let speed = self.policy_wheel_speed();
-            let (scaled_dx, scaled_dy) = if (speed - 1.0).abs() > 0.001 && speed > 0.0 {
-                let sy = ((dy as f64) * speed).round() as i16;
-                let sx = ((dx as f64) * speed).round() as i16;
+            let (scaled_dx, scaled_dy) = {
+                let mut rem = self.shared.input_wheel_rem.lock().expect("wheel_rem");
                 (
-                    if dx != 0 && sx == 0 { dx.signum() } else { sx },
-                    if dy != 0 && sy == 0 { dy.signum() } else { sy },
+                    Self::scale_remote_wheel_with_rem(dx, speed, &mut rem.0),
+                    Self::scale_remote_wheel_with_rem(dy, speed, &mut rem.1),
                 )
-            } else {
-                (dx, dy)
             };
+            if scaled_dx == 0 && scaled_dy == 0 {
+                return Ok(());
+            }
             let seq = server.next_seq();
             server.note_seq(seq);
             vec![InputEvent::wheel(seq, scaled_dx, scaled_dy)]

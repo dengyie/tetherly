@@ -15,6 +15,12 @@ pub(super) mod hook_wheel_state {
         let dx = REMAINDER_X.with(|r| super::wheel_accumulate(&mut r.borrow_mut(), raw_x));
         (dx, dy)
     }
+
+    /// Clear accumulated sub-detent wheel remainders across seat transitions.
+    pub(super) fn clear() {
+        REMAINDER_X.with(|r| *r.borrow_mut() = 0);
+        REMAINDER_Y.with(|r| *r.borrow_mut() = 0);
+    }
 }
 
 /// Arm/disarm the keyboard hook on the capture thread. The keyboard hook
@@ -125,6 +131,18 @@ pub struct HookControl {
 }
 
 #[cfg(target_os = "macos")]
+static MAC_TAP_PORT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub(super) fn clear_mac_tap_slot(slot: &std::sync::atomic::AtomicUsize) {
+    let _gate = MAC_TAP_PORT_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
 impl HookControl {
     pub fn is_armed(&self) -> bool {
         self.keyboard_armed
@@ -143,6 +161,9 @@ impl HookControl {
             .swap(on, std::sync::atomic::Ordering::SeqCst);
         if on {
             let _ = screen_size();
+            let _gate = MAC_TAP_PORT_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Proactively ensure the event taps are enabled in WindowServer whenever arming
             let port_addr = self.tap_port.load(std::sync::atomic::Ordering::SeqCst);
             if port_addr != 0 {
@@ -156,11 +177,16 @@ impl HookControl {
                 objc2_core_graphics::CGEvent::tap_enable(dock_port, true);
             }
         } else {
-            let dock_addr = self.dock_tap_port.load(std::sync::atomic::Ordering::SeqCst);
-            if prev && dock_addr != 0 {
-                let dock_port =
-                    unsafe { &*(dock_addr as *const objc2_core_foundation::CFMachPort) };
-                objc2_core_graphics::CGEvent::tap_enable(dock_port, false);
+            {
+                let _gate = MAC_TAP_PORT_GATE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let dock_addr = self.dock_tap_port.load(std::sync::atomic::Ordering::SeqCst);
+                if dock_addr != 0 {
+                    let dock_port =
+                        unsafe { &*(dock_addr as *const objc2_core_foundation::CFMachPort) };
+                    objc2_core_graphics::CGEvent::tap_enable(dock_port, false);
+                }
             }
             if let Ok(mut pressed) = self.pressed_modifiers.lock() {
                 // Seat returning to Local: flush key-up events for any held modifiers to remote
@@ -325,24 +351,31 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             if code >= 0 && lparam != 0 {
                 let mi = &*(lparam as *const MSLLHOOKSTRUCT);
-                // Never re-capture this node's own injected input.
-                if mi.flags & LLMHF_INJECTED == 0 {
-                    let ev = wparam as u32;
+                let ev = wparam as u32;
+                let is_injected = (mi.flags & LLMHF_INJECTED) != 0;
+                if is_injected && ev == WM_MOUSEMOVE {
+                    super::keymap_display::bump_cursor_baseline_epoch();
+                }
+                // Never re-capture this node's own injected input (filter strictly by magic tag).
+                if !is_injected
+                    || mi.dwExtraInfo != super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC
+                {
                     if MOUSE_RELAY.load(Ordering::Acquire) && is_mouse_motion_event(ev) {
                         if ev == WM_MOUSEMOVE {
                             let mut cur = POINT { x: 0, y: 0 };
-                            GetCursorPos(&mut cur);
-                            let dx = mi.pt.x - cur.x;
-                            let dy = mi.pt.y - cur.y;
-                            let (sw, sh) = cached_screen_size();
-                            let bogus = hook_delta_is_bogus(dx, dy, sw, sh);
-                            if (dx != 0 || dy != 0) && !bogus {
-                                push(RawInput::Move {
-                                    x: mi.pt.x,
-                                    y: mi.pt.y,
-                                    dx,
-                                    dy,
-                                });
+                            if GetCursorPos(&mut cur) != 0 {
+                                let dx = mi.pt.x - cur.x;
+                                let dy = mi.pt.y - cur.y;
+                                let (sw, sh) = cached_screen_size();
+                                let bogus = hook_delta_is_bogus(dx, dy, sw, sh);
+                                if (dx != 0 || dy != 0) && !bogus {
+                                    push(RawInput::Move {
+                                        x: mi.pt.x,
+                                        y: mi.pt.y,
+                                        dx,
+                                        dy,
+                                    });
+                                }
                             }
                         } else {
                             match ev {
@@ -410,12 +443,13 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                             if hook_move_state::take_warp_echo_reset_baseline(mi.pt.x, mi.pt.y) {
                                 return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                             }
-                            let (sw, sh) = cached_screen_size();
+                            let (vx, vy, vw, vh) =
+                                super::keymap_display::cached_virtual_desktop_bounds();
                             let cur = if win_local_move_needs_cursor_pos(
-                                mi.pt.x,
-                                mi.pt.y,
-                                sw,
-                                sh,
+                                mi.pt.x - vx,
+                                mi.pt.y - vy,
+                                vw,
+                                vh,
                                 hook_move_state::has_baseline(),
                             ) {
                                 let mut pt = POINT { x: 0, y: 0 };
@@ -424,7 +458,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                 None
                             };
                             let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
-                            if hook_delta_is_bogus(dx, dy, sw, sh) {
+                            if hook_delta_is_bogus(dx, dy, vw, vh) {
                                 dx = 0;
                                 dy = 0;
                             }
@@ -502,7 +536,9 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             if code >= 0 && lparam != 0 {
                 let ki = &*(lparam as *const KBDLLHOOKSTRUCT);
-                if ki.flags & LLKHF_INJECTED == 0 {
+                if ki.flags & LLKHF_INJECTED == 0
+                    || ki.dwExtraInfo != super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC
+                {
                     let ev = wparam as u32;
                     let vk = ki.vkCode as u16;
                     let armed = MOUSE_RELAY.load(Ordering::Acquire);
@@ -550,8 +586,8 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                     MOUSE_RELAY.store(false, Ordering::SeqCst);
                                     hook_move_state::clear_baseline();
                                     system_cursor::restore_async();
-                                    flush_swallowed_keys();
                                     push(RawInput::EmergencyEscape);
+                                    flush_swallowed_keys();
                                 } else {
                                     push(RawInput::Hotkey { action_id });
                                 }
@@ -592,8 +628,8 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                 MOUSE_RELAY.store(false, Ordering::SeqCst);
                                 hook_move_state::clear_baseline();
                                 system_cursor::restore_async();
-                                flush_swallowed_keys();
                                 push(RawInput::EmergencyEscape);
+                                flush_swallowed_keys();
                                 return 1;
                             }
                         }
@@ -740,10 +776,10 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     }
                     WM_HOOK_KB_ON => {
                         refresh_win_hook_screen_size();
-                        // Remote seat: arm the keyboard hook AND switch the
-                        // mouse hook into relay mode (swallow physical mouse
-                        // & keyboard events; Deskflow kHOOK_RELAY_EVENTS).
-                        MOUSE_RELAY.store(true, Ordering::SeqCst);
+                        hook_wheel_state::clear();
+                        // Remote seat: install WH_KEYBOARD_LL BEFORE enabling
+                        // MOUSE_RELAY so a failed hook install never leaves
+                        // physical input/cursor stranded.
                         if keyboard.is_null() {
                             keyboard = SetWindowsHookExW(
                                 WH_KEYBOARD_LL,
@@ -752,12 +788,24 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                 0,
                             );
                         }
+                        if keyboard.is_null() {
+                            let err = GetLastError();
+                            tracing::warn!(
+                                err,
+                                "SetWindowsHookExW(keyboard) failed; keeping MOUSE_RELAY disabled"
+                            );
+                            MOUSE_RELAY.store(false, Ordering::SeqCst);
+                            system_cursor::restore_async();
+                        } else {
+                            MOUSE_RELAY.store(true, Ordering::SeqCst);
+                        }
                     }
                     WM_HOOK_KB_OFF => {
                         // Local seat: pass everything through again, and flush
                         // key-ups for any keys still held on the remote seat.
                         MOUSE_RELAY.store(false, Ordering::SeqCst);
                         hook_move_state::clear_baseline();
+                        hook_wheel_state::clear();
                         flush_swallowed_keys();
                         if !keyboard.is_null() {
                             UnhookWindowsHookEx(keyboard);

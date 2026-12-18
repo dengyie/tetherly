@@ -151,7 +151,8 @@ impl InputHookSender {
             if dif == 0 {
                 if is_move {
                     let deq = self.inner.dequeue_pos.0.load(Ordering::Relaxed);
-                    if pos.wrapping_sub(deq) >= INPUT_QUEUE_CAPACITY - INPUT_QUEUE_NON_MOVE_RESERVE
+                    if (pos.wrapping_sub(deq) as isize)
+                        >= (INPUT_QUEUE_CAPACITY - INPUT_QUEUE_NON_MOVE_RESERVE) as isize
                     {
                         self.inner.dropped_moves.fetch_add(1, Ordering::Relaxed);
                         return false;

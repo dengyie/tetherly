@@ -4,7 +4,7 @@
 
 /// Shared pure geometry predicate: returns true if a window rect covers the entire
 /// monitor within a 2 px tolerance (excluding zero-sized rects).
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn rect_covers_monitor(win: [i32; 4], mon: [i32; 4]) -> bool {
     let [win_left, win_top, win_right, win_bottom] = win;
     let [mon_left, mon_top, mon_right, mon_bottom] = mon;
@@ -16,6 +16,58 @@ pub(crate) fn rect_covers_monitor(win: [i32; 4], mon: [i32; 4]) -> bool {
         && win_top <= mon_top + TOL
         && win_right >= mon_right - TOL
         && win_bottom >= mon_bottom - TOL
+}
+
+/// macOS display-coverage predicate supporting notched MacBooks (where native
+/// fullscreen starts below the ~37-38 pt notch inset) as well as exact/game
+/// fullscreen covering the entire display.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_window_covers_display(wr: [f64; 4], disp: [f64; 4]) -> bool {
+    let [wx, wy, ww, wh] = wr;
+    let [dx, dy, dw, dh] = disp;
+    if dw <= 1.0 || dh <= 1.0 || ww <= 1.0 || wh <= 1.0 {
+        return false;
+    }
+    const TOL: f64 = 2.0;
+    const NOTCH_MAX_INSET: f64 = 44.0;
+    (wx - dx).abs() <= TOL
+        && ((wx + ww) - (dx + dw)).abs() <= TOL
+        && wy >= dy - TOL
+        && wy <= dy + NOTCH_MAX_INSET
+        && ((wy + wh) - (dy + dh)).abs() <= TOL
+        && wh >= dh - (NOTCH_MAX_INSET + TOL)
+}
+
+/// Returns true when a macOS `layer == 24` menu bar window overlaps `disp`
+/// at its top edge (excluding off-screen auto-hidden menu bars).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_menubar_on_display(wr: [f64; 4], disp: [f64; 4]) -> bool {
+    let [wx, wy, ww, wh] = wr;
+    let [dx, dy, dw, dh] = disp;
+    if ww <= 1.0 || wh < 1.0 || dw <= 1.0 || dh <= 1.0 {
+        return false;
+    }
+    let x_overlap = (wx + ww).min(dx + dw) - wx.max(dx);
+    let y_overlap = (wy + wh).min(dy + dh) - wy.max(dy);
+    x_overlap > 1.0
+        && y_overlap > 0.0
+        && wy >= dy - 2.0
+        && wy <= dy + 44.0
+        && wh <= 80.0
+        && ww >= dw * 0.5
+}
+
+/// Per-display fullscreen decision: true iff at least one display is covered by
+/// the frontmost app AND that same display has no active menu bar (`layer == 24`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_displays_indicate_fullscreen(
+    covered_displays: &[bool],
+    has_menubar_on: &[bool],
+) -> bool {
+    covered_displays
+        .iter()
+        .zip(has_menubar_on.iter())
+        .any(|(&covered, &has_menubar)| covered && !has_menubar)
 }
 
 /// Returns true if the active foreground application appears to be running in
@@ -163,11 +215,32 @@ fn macos_is_foreground_fullscreen() -> bool {
         fn CFRelease(cf: *const c_void);
     }
 
-    let bounds = CGDisplayBounds(CGMainDisplayID());
-    if bounds.size.width <= 1.0 || bounds.size.height <= 1.0 {
+    let self_pid = std::process::id() as i32;
+    let front_pid = objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+            .unwrap_or(0)
+    });
+    if front_pid <= 0 || front_pid == self_pid {
         return false;
     }
-    let self_pid = std::process::id() as i32;
+
+    let mut display_ids = super::keymap_display::active_display_ids();
+    if display_ids.is_empty() {
+        display_ids.push(CGMainDisplayID());
+    }
+    let displays: Vec<[f64; 4]> = display_ids
+        .into_iter()
+        .map(|id| {
+            let b = CGDisplayBounds(id);
+            [b.origin.x, b.origin.y, b.size.width, b.size.height]
+        })
+        .filter(|d| d[2] > 1.0 && d[3] > 1.0)
+        .collect();
+    if displays.is_empty() {
+        return false;
+    }
 
     unsafe {
         let list = CGWindowListCopyWindowInfo(
@@ -198,8 +271,8 @@ fn macos_is_foreground_fullscreen() -> bool {
             K_CF_STRING_ENCODING_UTF8,
         );
 
-        let mut menu_bar_present = false;
-        let mut fullscreen_app_present = false;
+        let mut has_menubar_on = vec![false; displays.len()];
+        let mut covered_displays = vec![false; displays.len()];
 
         if !k_layer.is_null() && !k_bounds.is_null() && !k_pid.is_null() && !k_owner.is_null() {
             let count = CFArrayGetCount(list);
@@ -218,29 +291,46 @@ fn macos_is_foreground_fullscreen() -> bool {
                         K_CF_NUMBER_SINT32_TYPE,
                         &mut layer as *mut i32 as *mut c_void,
                     ) == 0
+                    || layer < 0
                 {
                     continue;
                 }
-                if layer == 24 {
-                    menu_bar_present = true;
+
+                let bounds_val = CFDictionaryGetValue(dict, k_bounds);
+                if bounds_val.is_null() {
                     continue;
                 }
-                if layer != 0 {
+                let mut wr = CGRect::default();
+                if CGRectMakeWithDictionaryRepresentation(bounds_val, &mut wr) == 0 {
                     continue;
                 }
+                let wr_arr = [wr.origin.x, wr.origin.y, wr.size.width, wr.size.height];
+
                 let mut owner_pid: i32 = 0;
                 let pid_val = CFDictionaryGetValue(dict, k_pid);
-                if !pid_val.is_null()
+                let has_pid = !pid_val.is_null()
                     && CFNumberGetValue(
                         pid_val,
                         K_CF_NUMBER_SINT32_TYPE,
                         &mut owner_pid as *mut i32 as *mut c_void,
-                    ) != 0
-                    && owner_pid == self_pid
-                {
+                    ) != 0;
+
+                if layer == 24 {
+                    if !has_pid || owner_pid != front_pid {
+                        for (disp_idx, &disp) in displays.iter().enumerate() {
+                            if macos_menubar_on_display(wr_arr, disp) {
+                                has_menubar_on[disp_idx] = true;
+                            }
+                        }
+                    }
                     continue;
                 }
-                let mut owner_buf = [0i8; 128];
+
+                if !has_pid || owner_pid != front_pid {
+                    continue;
+                }
+
+                let mut owner_buf = [0 as std::ffi::c_char; 128];
                 let owner_val = CFDictionaryGetValue(dict, k_owner);
                 let owner_name = if !owner_val.is_null()
                     && CFStringGetCString(
@@ -258,33 +348,15 @@ fn macos_is_foreground_fullscreen() -> bool {
                 };
                 if matches!(
                     owner_name.as_str(),
-                    "Finder" | "Dock" | "Window Server" | "Wallpaper" | "Control Center"
+                    "Dock" | "Window Server" | "Wallpaper" | "Control Center"
                 ) {
                     continue;
                 }
-                let bounds_val = CFDictionaryGetValue(dict, k_bounds);
-                if bounds_val.is_null() {
-                    continue;
-                }
-                let mut wr = CGRect::default();
-                if CGRectMakeWithDictionaryRepresentation(bounds_val, &mut wr) != 0
-                    && rect_covers_monitor(
-                        [
-                            wr.origin.x as i32,
-                            wr.origin.y as i32,
-                            (wr.origin.x + wr.size.width) as i32,
-                            (wr.origin.y + wr.size.height) as i32,
-                        ],
-                        [
-                            bounds.origin.x as i32,
-                            bounds.origin.y as i32,
-                            (bounds.origin.x + bounds.size.width) as i32,
-                            (bounds.origin.y + bounds.size.height) as i32,
-                        ],
-                    )
-                {
-                    fullscreen_app_present = true;
-                    break;
+
+                for (disp_idx, &disp) in displays.iter().enumerate() {
+                    if macos_window_covers_display(wr_arr, disp) {
+                        covered_displays[disp_idx] = true;
+                    }
                 }
             }
         }
@@ -302,7 +374,7 @@ fn macos_is_foreground_fullscreen() -> bool {
             CFRelease(k_owner);
         }
         CFRelease(list);
-        fullscreen_app_present && !menu_bar_present
+        macos_displays_indicate_fullscreen(&covered_displays, &has_menubar_on)
     }
 }
 
@@ -320,5 +392,72 @@ mod tests {
         ));
         assert!(!rect_covers_monitor([0, 0, 1920, 1040], [0, 0, 1920, 1080]));
         assert!(!rect_covers_monitor([0, 0, 0, 0], [0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn macos_window_covers_display_supports_notched_and_secondary_displays() {
+        // Notched MacBook Pro 14" (1512x982) native Space fullscreen (below 38 pt notch).
+        let mbp_disp = [0.0, 0.0, 1512.0, 982.0];
+        assert!(macos_window_covers_display(
+            [0.0, 38.0, 1512.0, 944.0],
+            mbp_disp
+        ));
+        // Notched MacBook Air (1470x956) fullscreen (below 37 pt notch).
+        let mba_disp = [0.0, 0.0, 1470.0, 956.0];
+        assert!(macos_window_covers_display(
+            [0.0, 37.0, 1470.0, 919.0],
+            mba_disp
+        ));
+        // Normal window above Dock does not cover bottom edge.
+        assert!(!macos_window_covers_display(
+            [0.0, 38.0, 1512.0, 870.0],
+            mbp_disp
+        ));
+        // Exclusive fullscreen game covering full display (origin.y = 0).
+        let ext_disp = [1512.0, 0.0, 1920.0, 1080.0];
+        assert!(macos_window_covers_display(
+            [1512.0, 0.0, 1920.0, 1080.0],
+            ext_disp
+        ));
+        // Left-side negative-origin secondary monitor.
+        let left_disp = [-1920.0, 0.0, 1920.0, 1080.0];
+        assert!(macos_window_covers_display(
+            [-1920.0, 0.0, 1920.0, 1080.0],
+            left_disp
+        ));
+        // Window spanning across two monitors must not match single display.
+        assert!(!macos_window_covers_display(
+            [0.0, 0.0, 3432.0, 982.0],
+            mbp_disp
+        ));
+    }
+
+    #[test]
+    fn macos_menubar_and_per_display_fullscreen_decision() {
+        let disp0 = [0.0, 0.0, 1512.0, 982.0];
+        let disp1 = [1512.0, 0.0, 1920.0, 1080.0];
+
+        // Visible menubar overlaps only its own display.
+        assert!(macos_menubar_on_display([0.0, 0.0, 1512.0, 38.0], disp0));
+        assert!(!macos_menubar_on_display([0.0, 0.0, 1512.0, 38.0], disp1));
+        assert!(macos_menubar_on_display([1512.0, 0.0, 1920.0, 24.0], disp1));
+        // Off-screen auto-hidden menubar above top edge does not count.
+        assert!(!macos_menubar_on_display([0.0, -24.0, 1512.0, 24.0], disp0));
+
+        // Display 0 fullscreen (no menubar), Display 1 desktop (has menubar) -> fullscreen = true.
+        assert!(macos_displays_indicate_fullscreen(
+            &[true, false],
+            &[false, true]
+        ));
+        // Neither display covered, even if Display 1 lacks a menubar -> fullscreen = false.
+        assert!(!macos_displays_indicate_fullscreen(
+            &[false, false],
+            &[true, false]
+        ));
+        // Covered display still has a visible menubar -> fullscreen = false.
+        assert!(!macos_displays_indicate_fullscreen(
+            &[true, false],
+            &[true, false]
+        ));
     }
 }

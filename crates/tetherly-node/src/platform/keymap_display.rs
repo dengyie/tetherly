@@ -32,20 +32,26 @@ pub(crate) fn tap_reports_button(mask: u8, armed: bool) -> bool {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn hook_delta_is_bogus(dx: i32, dy: i32, width: i32, height: i32) -> bool {
     let (w, h) = (width.max(1), height.max(1));
-    let bogus_zone = (w.min(h) / 24).clamp(10, 48);
+    let bogus_zone = (w.min(h) / 14).clamp(10, 64);
     let (cx, cy) = (w / 2, h / 2);
     let bogus_x = if dx > 0 {
-        dx + bogus_zone > w - cx
+        dx.saturating_add(bogus_zone) > w - cx
     } else {
-        -dx + bogus_zone > cx
+        dx.saturating_neg().saturating_add(bogus_zone) > cx
     };
     let bogus_y = if dy > 0 {
-        dy + bogus_zone > h - cy
+        dy.saturating_add(bogus_zone) > h - cy
     } else {
-        -dy + bogus_zone > cy
+        dy.saturating_neg().saturating_add(bogus_zone) > cy
     };
     bogus_x || bogus_y
 }
+
+/// Tag attached to Tetherly's own `SendInput` events on Windows (`"TETH"`),
+/// allowing low-level hooks to filter out self-injected events without dropping
+/// input synthesized by third-party accessibility or mouse drivers.
+#[cfg(windows)]
+pub(crate) const TETHERLY_WIN_INJECTED_MAGIC: usize = 0x5445_5448;
 
 #[cfg(windows)]
 pub(super) fn make_mouse_input(
@@ -66,7 +72,7 @@ pub(super) fn make_mouse_input(
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: TETHERLY_WIN_INJECTED_MAGIC,
             },
         },
     }
@@ -75,10 +81,10 @@ pub(super) fn make_mouse_input(
 #[cfg(windows)]
 pub(super) fn send_win_inputs(
     inputs: &mut [windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT],
-) {
+) -> u32 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
     if inputs.is_empty() {
-        return;
+        return 0;
     }
     unsafe {
         let sent = SendInput(
@@ -93,7 +99,16 @@ pub(super) fn send_win_inputs(
                 err,
                 "SendInput failed to inject input batch"
             );
+        } else if sent < inputs.len() as u32 {
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            tracing::warn!(
+                count = inputs.len(),
+                sent,
+                err,
+                "SendInput partially injected input batch"
+            );
         }
+        sent
     }
 }
 
@@ -368,20 +383,168 @@ fn screen_size_uncached() -> (i32, i32) {
     (1920, 1080)
 }
 
-static CACHED_SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static CACHED_SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[allow(dead_code)]
+static CURSOR_BASELINE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[allow(dead_code)]
+pub(crate) fn bump_cursor_baseline_epoch() -> u64 {
+    CURSOR_BASELINE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+#[allow(dead_code)]
+pub(crate) fn cursor_baseline_epoch() -> u64 {
+    CURSOR_BASELINE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn pack_i32_pair(a: i32, b: i32) -> u64 {
+    (((a as u32) as u64) << 32) | ((b as u32) as u64)
+}
+
+#[inline]
+fn unpack_i32_pair(packed: u64) -> (i32, i32) {
+    (
+        (packed >> 32) as u32 as i32,
+        (packed & 0xFFFF_FFFF) as u32 as i32,
+    )
+}
+
+static CACHED_SCREEN_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHED_VIRT_ORIGIN_PACKED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CACHED_VIRT_SIZE_PACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn active_display_ids() -> Vec<objc2_core_graphics::CGDirectDisplayID> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C-unwind" {
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut objc2_core_graphics::CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> i32;
+    }
+    let mut count: u32 = 0;
+    let mut ids: Vec<objc2_core_graphics::CGDirectDisplayID> = Vec::new();
+    let err = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
+    if err == 0 && count > 0 {
+        ids.resize(count as usize, 0);
+        let mut actual: u32 = 0;
+        let err2 = unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut actual) };
+        if err2 == 0 && actual > 0 {
+            ids.truncate(actual as usize);
+        } else {
+            ids.clear();
+        }
+    }
+    ids
+}
+
+#[cfg(target_os = "macos")]
+pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    let ids = active_display_ids();
+    let main_id = objc2_core_graphics::CGMainDisplayID();
+    if ids.is_empty() {
+        let b = objc2_core_graphics::CGDisplayBounds(main_id);
+        return (
+            b.origin.x.floor() as i32,
+            b.origin.y.floor() as i32,
+            b.size.width.round().max(1.0) as i32,
+            b.size.height.round().max(1.0) as i32,
+        );
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for id in ids {
+        let b = objc2_core_graphics::CGDisplayBounds(id);
+        if b.size.width <= 0.0 || b.size.height <= 0.0 {
+            continue;
+        }
+        min_x = min_x.min(b.origin.x);
+        min_y = min_y.min(b.origin.y);
+        max_x = max_x.max(b.origin.x + b.size.width);
+        max_y = max_y.max(b.origin.y + b.size.height);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        let b = objc2_core_graphics::CGDisplayBounds(main_id);
+        return (
+            b.origin.x.floor() as i32,
+            b.origin.y.floor() as i32,
+            b.size.width.round().max(1.0) as i32,
+            b.size.height.round().max(1.0) as i32,
+        );
+    }
+    (
+        min_x.floor() as i32,
+        min_y.floor() as i32,
+        (max_x - min_x).round().max(1.0) as i32,
+        (max_y - min_y).round().max(1.0) as i32,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    (0, 0, 1920, 1080)
+}
+
+fn store_cached_display_metrics(primary: (i32, i32), virt: (i32, i32, i32, i32)) {
+    use std::sync::atomic::Ordering;
+    CACHED_SCREEN_PACKED.store(pack_i32_pair(primary.0, primary.1), Ordering::Release);
+    CACHED_VIRT_ORIGIN_PACKED.store(pack_i32_pair(virt.0, virt.1), Ordering::Release);
+    CACHED_VIRT_SIZE_PACKED.store(
+        pack_i32_pair(virt.2.max(1), virt.3.max(1)),
+        Ordering::Release,
+    );
+}
 
 /// Lock-free read of the last cached primary-monitor `(width, height)`,
 /// falling back to `screen_size()` before the cache has been populated.
 /// Safe inside real-time input callbacks such as macOS `CGEventTap`.
 pub fn cached_screen_size() -> (i32, i32) {
     use std::sync::atomic::Ordering;
-    let w = CACHED_SCREEN_W.load(Ordering::Relaxed);
-    let h = CACHED_SCREEN_H.load(Ordering::Relaxed);
+    let (w, h) = unpack_i32_pair(CACHED_SCREEN_PACKED.load(Ordering::Acquire));
     if w > 0 && h > 0 {
         (w, h)
     } else {
         screen_size()
+    }
+}
+
+/// Lock-free read of the last cached virtual desktop `(origin_x, origin_y, width, height)`.
+/// Falls back to `virtual_desktop_bounds()` before the cache has been populated.
+pub fn cached_virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    use std::sync::atomic::Ordering;
+    let (vw, vh) = unpack_i32_pair(CACHED_VIRT_SIZE_PACKED.load(Ordering::Acquire));
+    if vw > 0 && vh > 0 {
+        let (vx, vy) = unpack_i32_pair(CACHED_VIRT_ORIGIN_PACKED.load(Ordering::Acquire));
+        (vx, vy, vw, vh)
+    } else {
+        let _ = screen_size();
+        let (vw, vh) = unpack_i32_pair(CACHED_VIRT_SIZE_PACKED.load(Ordering::Acquire));
+        if vw > 0 && vh > 0 {
+            let (vx, vy) = unpack_i32_pair(CACHED_VIRT_ORIGIN_PACKED.load(Ordering::Acquire));
+            (vx, vy, vw, vh)
+        } else {
+            virtual_desktop_bounds()
+        }
     }
 }
 
@@ -399,29 +562,47 @@ pub(super) fn refresh_screen_size() -> (i32, i32) {
 }
 
 fn screen_size_inner(force: bool) -> (i32, i32) {
-    use std::sync::atomic::Ordering;
+    struct ScreenCacheEntry {
+        primary: (i32, i32),
+        virt: (i32, i32, i32, i32),
+        updated_at: std::time::Instant,
+    }
     const TTL: std::time::Duration = std::time::Duration::from_secs(2);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<((i32, i32), std::time::Instant)>> =
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ScreenCacheEntry>> =
         std::sync::OnceLock::new();
     let cell = CACHE.get_or_init(|| {
         let initial = screen_size_uncached();
-        CACHED_SCREEN_W.store(initial.0, Ordering::Relaxed);
-        CACHED_SCREEN_H.store(initial.1, Ordering::Relaxed);
-        std::sync::Mutex::new((initial, std::time::Instant::now()))
+        let initial_virt = virtual_desktop_bounds();
+        store_cached_display_metrics(initial, initial_virt);
+        std::sync::Mutex::new(ScreenCacheEntry {
+            primary: initial,
+            virt: initial_virt,
+            updated_at: std::time::Instant::now(),
+        })
     });
     if let Ok(mut guard) = cell.lock() {
         let now = std::time::Instant::now();
-        if force || now.duration_since(guard.1) >= TTL || guard.0 .0 <= 0 || guard.0 .1 <= 0 {
+        if force
+            || now.duration_since(guard.updated_at) >= TTL
+            || guard.primary.0 <= 0
+            || guard.primary.1 <= 0
+            || guard.virt.2 <= 0
+            || guard.virt.3 <= 0
+        {
             let fresh = screen_size_uncached();
-            CACHED_SCREEN_W.store(fresh.0, Ordering::Relaxed);
-            CACHED_SCREEN_H.store(fresh.1, Ordering::Relaxed);
-            *guard = (fresh, now);
+            let fresh_virt = virtual_desktop_bounds();
+            store_cached_display_metrics(fresh, fresh_virt);
+            *guard = ScreenCacheEntry {
+                primary: fresh,
+                virt: fresh_virt,
+                updated_at: now,
+            };
         }
-        return guard.0;
+        return guard.primary;
     }
     let fresh = screen_size_uncached();
-    CACHED_SCREEN_W.store(fresh.0, Ordering::Relaxed);
-    CACHED_SCREEN_H.store(fresh.1, Ordering::Relaxed);
+    let fresh_virt = virtual_desktop_bounds();
+    store_cached_display_metrics(fresh, fresh_virt);
     fresh
 }
 
@@ -466,7 +647,16 @@ pub fn local_display_probe() -> Option<(u32, u32, Option<f32>)> {
     if !(w >= 1.0 && h >= 1.0) {
         return None;
     }
-    let px_w = objc2_core_graphics::CGDisplayPixelsWide(main_id) as f64;
+    let px_w = if let Some(mode) = objc2_core_graphics::CGDisplayCopyDisplayMode(main_id) {
+        let mw = objc2_core_graphics::CGDisplayMode::pixel_width(Some(&mode));
+        if mw > 0 {
+            mw as f64
+        } else {
+            objc2_core_graphics::CGDisplayPixelsWide(main_id) as f64
+        }
+    } else {
+        objc2_core_graphics::CGDisplayPixelsWide(main_id) as f64
+    };
     let scale = (px_w > 0.0).then_some((px_w / w) as f32);
     Some((w as u32, h as u32, scale))
 }
@@ -574,5 +764,26 @@ mod tests {
         assert_eq!(win_vk_to_mac_keycode(0xDC), Some(0x2A));
         assert_eq!(win_vk_to_mac_keycode(0xE2), Some(0x0A));
         assert!(win_vk_to_mac_keycode(0x84).is_none());
+    }
+
+    #[test]
+    fn packed_i32_pair_preserves_negative_and_positive_bounds() {
+        for (a, b) in [
+            (0, 0),
+            (1920, 1080),
+            (-1920, -1080),
+            (-1, i32::MAX),
+            (i32::MIN, -1),
+        ] {
+            assert_eq!(unpack_i32_pair(pack_i32_pair(a, b)), (a, b));
+        }
+    }
+
+    #[test]
+    fn cursor_baseline_epoch_increments_monotonically() {
+        let before = cursor_baseline_epoch();
+        let bumped = bump_cursor_baseline_epoch();
+        assert!(bumped > before);
+        assert!(cursor_baseline_epoch() >= bumped);
     }
 }

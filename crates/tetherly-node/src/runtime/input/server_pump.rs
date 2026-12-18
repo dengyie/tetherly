@@ -90,55 +90,115 @@ impl Node {
         if let Some(tx) = tx_opt {
             if let [ev] = events.as_slice() {
                 let is_mv = matches!(ev.kind, tetherly_core::InputKind::Move { .. });
-                let frame = ev.to_frame()?;
-                match tx.try_send(frame) {
-                    Ok(()) => return Ok(()),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        if is_mv {
-                            return Ok(());
+                let is_release = matches!(
+                    ev.kind,
+                    tetherly_core::InputKind::Button { down: false, .. }
+                        | tetherly_core::InputKind::Key { down: false, .. }
+                        | tetherly_core::InputKind::Leave
+                );
+                let mut frame = ev.to_frame()?;
+                let mut retry = 0u8;
+                loop {
+                    match tx.try_send(frame) {
+                        Ok(()) => return Ok(()),
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            if is_mv {
+                                return Ok(());
+                            }
+                            if is_release && retry < 8 {
+                                frame = returned;
+                                retry += 1;
+                                if retry <= 2 {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                continue;
+                            }
+                            return Err(CoreError::Json("input queue full; peer too slow".into()));
                         }
-                        return Err(CoreError::Json("input queue full; peer too slow".into()));
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
                 }
             } else {
                 // All-or-nothing: reserve every slot before sending any frame, so
                 // queue pressure can never deliver a key-down without its key-up
                 // (or an Enter without its Move). Moves are the only frames shed
-                // to make the rest fit; order is preserved either way.
-                let is_move =
-                    |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
+                // to make the rest fit; order is preserved either way. A Move
+                // immediately following Enter is never shed.
+                let mut prev_was_enter = false;
                 let frames = events
                     .iter()
-                    .map(|ev| Ok((is_move(ev), ev.to_frame()?)))
+                    .map(|ev| {
+                        let sheddable = matches!(ev.kind, tetherly_core::InputKind::Move { .. })
+                            && !prev_was_enter;
+                        prev_was_enter = matches!(ev.kind, tetherly_core::InputKind::Enter);
+                        Ok((sheddable, ev.to_frame()?))
+                    })
                     .collect::<Result<Vec<_>, CoreError>>()?;
-                let essential = frames.iter().filter(|(mv, _)| !mv).count();
-                let reserved = match tx.try_reserve_many(frames.len()) {
-                    Ok(p) => Ok((p, false)),
-                    Err(mpsc::error::TrySendError::Full(())) if essential < frames.len() => {
-                        if essential == 0 {
+                let has_release = events.iter().any(|ev| {
+                    matches!(
+                        ev.kind,
+                        tetherly_core::InputKind::Button { down: false, .. }
+                            | tetherly_core::InputKind::Key { down: false, .. }
+                            | tetherly_core::InputKind::Leave
+                    )
+                });
+                let essential = frames.iter().filter(|(shed, _)| !shed).count();
+                if essential == 0 {
+                    match tx.try_reserve_many(frames.len()) {
+                        Ok(mut permits) => {
+                            for (_, frame) in frames {
+                                if let Some(p) = permits.next() {
+                                    p.send(frame);
+                                }
+                            }
                             return Ok(());
                         }
-                        tx.try_reserve_many(essential).map(|p| (p, true))
+                        Err(mpsc::error::TrySendError::Full(())) => return Ok(()),
+                        Err(mpsc::error::TrySendError::Closed(())) => {}
                     }
-                    Err(e) => Err(e),
-                };
-                match reserved {
-                    Ok((mut permits, shed_moves)) => {
-                        for (mv, frame) in frames {
-                            if shed_moves && mv {
-                                continue;
+                } else {
+                    let mut retry = 0u8;
+                    loop {
+                        let reserved = match tx.try_reserve_many(frames.len()) {
+                            Ok(p) => Ok((p, false)),
+                            Err(mpsc::error::TrySendError::Full(()))
+                                if essential < frames.len() =>
+                            {
+                                tx.try_reserve_many(essential).map(|p| (p, true))
                             }
-                            if let Some(p) = permits.next() {
-                                p.send(frame);
+                            Err(e) => Err(e),
+                        };
+                        match reserved {
+                            Ok((mut permits, shed_moves)) => {
+                                for (shed, frame) in frames {
+                                    if shed_moves && shed {
+                                        continue;
+                                    }
+                                    if let Some(p) = permits.next() {
+                                        p.send(frame);
+                                    }
+                                }
+                                return Ok(());
                             }
+                            Err(mpsc::error::TrySendError::Full(())) => {
+                                if has_release && tx.max_capacity() >= essential && retry < 8 {
+                                    retry += 1;
+                                    if retry <= 2 {
+                                        std::thread::yield_now();
+                                    } else {
+                                        std::thread::sleep(std::time::Duration::from_millis(1));
+                                    }
+                                    continue;
+                                }
+                                return Err(CoreError::Json(
+                                    "input queue full; peer too slow".into(),
+                                ));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(())) => break,
                         }
-                        return Ok(());
                     }
-                    Err(mpsc::error::TrySendError::Full(())) => {
-                        return Err(CoreError::Json("input queue full; peer too slow".into()));
-                    }
-                    Err(mpsc::error::TrySendError::Closed(())) => {}
                 }
             }
         }
@@ -274,17 +334,39 @@ impl Node {
                         }
                     }
                 }
-                for f in buffered {
-                    let _ = tx.try_send(f);
-                }
                 let resume_frames: Vec<InnerFrame> = {
                     let mut engine = self.shared.input_engine.lock().expect("engine");
-                    engine.resume_remote();
-                    let frames = engine
-                        .drain()
-                        .into_iter()
-                        .filter_map(|ev| ev.to_frame().ok())
-                        .collect::<Vec<_>>();
+                    let mut frames = Vec::with_capacity(buffered.len() + 2);
+                    let enter_seq = engine.next_seq();
+                    engine.note_seq(enter_seq);
+                    if let Ok(f) = InputEvent::enter(enter_seq).to_frame() {
+                        frames.push(f);
+                    }
+                    let mut buffered_had_move = false;
+                    for f in buffered {
+                        if let Ok(mut ev) = tetherly_core::InputEvent::from_frame(&f) {
+                            if matches!(ev.kind, tetherly_core::InputKind::Move { .. }) {
+                                buffered_had_move = true;
+                            }
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            ev.seq = seq;
+                            if let Ok(reseq) = ev.to_frame() {
+                                frames.push(reseq);
+                            }
+                        } else {
+                            frames.push(f);
+                        }
+                    }
+                    if !buffered_had_move {
+                        let sync_seq = engine.next_seq();
+                        engine.note_seq(sync_seq);
+                        let (rem_x, rem_y) = engine.remote_pos();
+                        if let Ok(sync_mv) = InputEvent::move_to(sync_seq, rem_x, rem_y).to_frame()
+                        {
+                            frames.push(sync_mv);
+                        }
+                    }
                     if let Some(f) = frames.get(1) {
                         if let Ok(ev) = tetherly_core::InputEvent::from_frame(f) {
                             if let tetherly_core::InputKind::Move { x, y } = ev.kind {
@@ -315,7 +397,15 @@ impl Node {
 
         let channel_gen = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst);
         let peer_ip = sess.peer_addr.ip();
-        *self.shared.input_out.lock().expect("input_out") = Some((channel_gen, tx));
+        {
+            let mut out = self.shared.input_out.lock().expect("input_out");
+            *self
+                .shared
+                .input_peer_down_evicted_gen
+                .lock()
+                .expect("input_peer_down_evicted_gen") = None;
+            *out = Some((channel_gen, tx));
+        }
         *self.shared.input_out_ip.lock().expect("input_out_ip") = Some(peer_ip);
         *self.shared.input_out_peer.lock().expect("input_out_peer") = Some(peer_id.clone());
         *self.shared.input_peer.lock().expect("input_peer") = Some(peer_id.clone());
@@ -388,10 +478,13 @@ impl Node {
                                             node.drag_handoff_on_return();
                                             node.shared.input_engine.lock().expect("engine").on_remote_leave();
                                             *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                                            *node.shared.input_wheel_rem.lock().expect("wheel_rem") =
+                                                (0.0, 0.0);
                                             node.release_input_tunnel_local("target returned to its local seat");
                                             node.disarm_input_capture();
                                             let (cx, cy) = node.shared.input_engine.lock().expect("engine").local_pos();
-                                            crate::platform::warp_mouse_position(cx, cy);
+                                            let (vx, vy, _, _) = crate::platform::cached_virtual_desktop_bounds();
+                                            crate::platform::warp_mouse_position(vx + cx, vy + cy);
                                             node.emit(UiEvent::input_seat_changed(
                                                 "local",
                                                 true,
@@ -459,7 +552,17 @@ impl Node {
                     *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
                     true
                 } else {
-                    false
+                    let mut evicted = node
+                        .shared
+                        .input_peer_down_evicted_gen
+                        .lock()
+                        .expect("input_peer_down_evicted_gen");
+                    if out.is_none() && *evicted == Some(channel_gen) {
+                        *evicted = None;
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
 
@@ -492,7 +595,8 @@ impl Node {
                     (None, Some(_)) | (Some(_), None) => was_current_channel,
                     (None, None) => true,
                 };
-                role_now == InputTunnelRole::Controller
+                was_current_channel
+                    && role_now == InputTunnelRole::Controller
                     && epoch_matches
                     && peer_now.as_ref().map(|d| d.to_string()).as_deref() == Some(peer_id.as_str())
             };
@@ -502,6 +606,7 @@ impl Node {
 
             let is_remote =
                 node.shared.input_engine.lock().expect("engine").seat() == CursorSeat::Remote;
+            let was_remote = is_remote;
             let is_shutting_down = *node.shared.shutdown.subscribe().borrow();
 
             if is_remote && !is_shutting_down {
@@ -598,6 +703,7 @@ impl Node {
                     .expect("engine")
                     .on_peer_gone();
                 *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                *node.shared.input_wheel_rem.lock().expect("wheel_rem") = (0.0, 0.0);
                 // §102.7 (m3_12 windows red): pump-side teardown visibility —
                 // the release trace below only shows the grant side; ring a
                 // pump_exit-style entry first so red runs can tell "pump saw
@@ -608,8 +714,11 @@ impl Node {
                 );
                 node.release_input_tunnel_local("peer session gone");
                 node.disarm_input_capture();
-                let (cx, cy) = node.shared.input_engine.lock().expect("engine").local_pos();
-                crate::platform::warp_mouse_position(cx, cy);
+                if was_remote {
+                    let (cx, cy) = node.shared.input_engine.lock().expect("engine").local_pos();
+                    let (vx, vy, _, _) = crate::platform::cached_virtual_desktop_bounds();
+                    crate::platform::warp_mouse_position(vx + cx, vy + cy);
+                }
                 node.emit(UiEvent::input_seat_changed("local", false, None));
             }
         });

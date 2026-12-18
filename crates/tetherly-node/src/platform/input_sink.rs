@@ -324,6 +324,79 @@ impl WinMoveInjectionPolicy {
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WinMoveDispatchPlan {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) normal_method: WinMoveMethod,
+    pub(super) method: WinMoveMethod,
+    pub(super) skip_move: bool,
+    pub(super) forced_wake_only_while_degraded: bool,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn plan_win_move_dispatch(
+    policy: &WinMoveInjectionPolicy,
+    prev_buttons_down: u8,
+    has_paired_btn: bool,
+    now_ms: u64,
+    is_dup: bool,
+    wake_needed: bool,
+) -> WinMoveDispatchPlan {
+    let normal_method = policy.choose(prev_buttons_down, has_paired_btn, now_ms);
+    let method = if wake_needed {
+        WinMoveMethod::SendInput
+    } else {
+        normal_method
+    };
+    let skip_move = is_dup && !wake_needed;
+    let forced_wake_only_while_degraded = wake_needed
+        && policy.is_degraded()
+        && !has_paired_btn
+        && (is_dup || normal_method == WinMoveMethod::SetCursorPos);
+    WinMoveDispatchPlan {
+        normal_method,
+        method,
+        skip_move,
+        forced_wake_only_while_degraded,
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WinSendInputTelemetryKind {
+    None,
+    Move,
+    Other,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn classify_win_sendinput_telemetry(
+    full_batch_sent: bool,
+    standalone_move: bool,
+    is_mouse_other: bool,
+    forced_wake_only_while_degraded: bool,
+    elapsed_us: u64,
+) -> WinSendInputTelemetryKind {
+    if !full_batch_sent {
+        return WinSendInputTelemetryKind::None;
+    }
+    if standalone_move {
+        if forced_wake_only_while_degraded && elapsed_us > WIN_SENDINPUT_RECOVER_US {
+            return WinSendInputTelemetryKind::None;
+        }
+        return WinSendInputTelemetryKind::Move;
+    }
+    if is_mouse_other {
+        return WinSendInputTelemetryKind::Other;
+    }
+    WinSendInputTelemetryKind::None
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InjectOp {
     Move { x: i32, y: i32 },
     Button { mask: u8, down: bool },
@@ -443,6 +516,13 @@ impl InjectQueue {
             {
                 self.ops.remove(pos);
                 self.coalesced_wheels += 1;
+            } else if let Some(pos) = self.ops.iter().position(|queued| {
+                !matches!(
+                    queued,
+                    InjectOp::Button { down: false, .. } | InjectOp::Key { down: false, .. }
+                )
+            }) {
+                self.ops.remove(pos);
             } else {
                 self.ops.pop_front();
             }
@@ -547,6 +627,104 @@ pub(super) fn pixel_to_abs(px: i32, extent: i32) -> i32 {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemInputSink;
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn win_move_target_from_bounds(
+    x: i32,
+    y: i32,
+    active_rect: Option<(i32, i32, u32, u32)>,
+    primary: (i32, i32),
+    virt: (i32, i32, i32, i32),
+) -> (bool, i32, i32, i32, i32) {
+    if let Some(mon) = active_rect {
+        let (px, py) = monitor_norm_to_pixel(x, y, mon);
+        let (abs_x, abs_y) = map_monitor_norm_to_virtual_desktop(x, y, mon, virt);
+        (true, px, py, abs_x, abs_y)
+    } else {
+        let (pw, ph) = primary;
+        let (vx, vy, vw, vh) = virt;
+        if vx != 0 || vy != 0 || vw != pw || vh != ph {
+            let mon = (vx, vy, vw.max(1) as u32, vh.max(1) as u32);
+            let (px, py) = monitor_norm_to_pixel(x, y, mon);
+            let (abs_x, abs_y) = map_monitor_norm_to_virtual_desktop(x, y, mon, (vx, vy, vw, vh));
+            (true, px, py, abs_x, abs_y)
+        } else {
+            // Round to nearest: must mirror the controller engine's rounded
+            // norm/denorm, else each round trip truncates in one direction and
+            // repeated crossings walk the cursor (production bug).
+            let su = tetherly_core::SCREEN_UNITS as i64;
+            let px = ((x.clamp(0, tetherly_core::SCREEN_UNITS) as i64
+                * (pw.saturating_sub(1) as i64)
+                + su / 2)
+                / su) as i32;
+            let py = ((y.clamp(0, tetherly_core::SCREEN_UNITS) as i64
+                * (ph.saturating_sub(1) as i64)
+                + su / 2)
+                / su) as i32;
+            let abs_x = pixel_to_abs(px, pw);
+            let abs_y = pixel_to_abs(py, ph);
+            (false, px, py, abs_x, abs_y)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn win_wake_nudge_abs(
+    px: i32,
+    py: i32,
+    abs_x: i32,
+    abs_y: i32,
+    is_virt: bool,
+    active_rect: Option<(i32, i32, u32, u32)>,
+    primary: (i32, i32),
+    virt: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
+    let (min_x, max_x, min_y, max_y) = if let Some((ox, oy, mw, mh)) = active_rect {
+        (
+            ox,
+            ox.saturating_add(mw.max(1) as i32 - 1),
+            oy,
+            oy.saturating_add(mh.max(1) as i32 - 1),
+        )
+    } else if is_virt {
+        let (vx, vy, vw, vh) = virt;
+        (
+            vx,
+            vx.saturating_add(vw.max(1) - 1),
+            vy,
+            vy.saturating_add(vh.max(1) - 1),
+        )
+    } else {
+        let (pw, ph) = primary;
+        (0, pw.max(1) - 1, 0, ph.max(1) - 1)
+    };
+    let (nudge_px, nudge_py) = if max_x > min_x {
+        let nx = if px < max_x { px + 1 } else { px - 1 };
+        (nx, py)
+    } else if max_y > min_y {
+        let ny = if py < max_y { py + 1 } else { py - 1 };
+        (px, ny)
+    } else {
+        return None;
+    };
+    let (n_abs_x, n_abs_y) = if is_virt {
+        let (vx, vy, vw, vh) = virt;
+        (
+            pixel_to_abs(nudge_px.saturating_sub(vx), vw.max(1)),
+            pixel_to_abs(nudge_py.saturating_sub(vy), vh.max(1)),
+        )
+    } else {
+        let (pw, ph) = primary;
+        (
+            pixel_to_abs(nudge_px, pw.max(1)),
+            pixel_to_abs(nudge_py, ph.max(1)),
+        )
+    };
+    ((n_abs_x, n_abs_y) != (abs_x, abs_y)).then_some((n_abs_x, n_abs_y))
+}
+
 #[cfg(windows)]
 fn win_compute_move_target(
     x: i32,
@@ -556,50 +734,70 @@ fn win_compute_move_target(
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
-    };
-    if let Some(mon) = active_rect {
-        let (px, py) = monitor_norm_to_pixel(x, y, mon);
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        let (abs_x, abs_y) = map_monitor_norm_to_virtual_desktop(x, y, mon, (vx, vy, vw, vh));
-        (
-            true,
-            px,
-            py,
-            abs_x,
-            abs_y,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        )
-    } else {
-        let (w, h) = cached_screen_size();
-        // Round to nearest: must mirror the controller engine's rounded
-        // norm/denorm, else each round trip truncates in one direction and
-        // repeated crossings walk the cursor (production bug).
-        let px = ((x.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (w.saturating_sub(1) as i64)
-            + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64)) as i32;
-        let py = ((y.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (h.saturating_sub(1) as i64)
-            + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64)) as i32;
-        let abs_x = pixel_to_abs(px, w);
-        let abs_y = pixel_to_abs(py, h);
-        (
-            false,
-            px,
-            py,
-            abs_x,
-            abs_y,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-        )
+    let primary = cached_screen_size();
+    let virt = cached_virtual_desktop_bounds();
+    let (is_virt, px, py, abs_x, abs_y) =
+        win_move_target_from_bounds(x, y, active_rect, primary, virt);
+    let mut flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    if is_virt {
+        flags |= MOUSEEVENTF_VIRTUALDESK;
+    }
+    (is_virt, px, py, abs_x, abs_y, flags)
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn win_button_flags(mask: u8, down: bool) -> Option<(u32, u32)> {
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+    const MOUSEEVENTF_XUP: u32 = 0x0100;
+    match mask {
+        m if m & tetherly_core::BTN_LEFT != 0 => Some((
+            if down {
+                MOUSEEVENTF_LEFTDOWN
+            } else {
+                MOUSEEVENTF_LEFTUP
+            },
+            0u32,
+        )),
+        m if m & tetherly_core::BTN_RIGHT != 0 => Some((
+            if down {
+                MOUSEEVENTF_RIGHTDOWN
+            } else {
+                MOUSEEVENTF_RIGHTUP
+            },
+            0u32,
+        )),
+        m if m & tetherly_core::BTN_MIDDLE != 0 => Some((
+            if down {
+                MOUSEEVENTF_MIDDLEDOWN
+            } else {
+                MOUSEEVENTF_MIDDLEUP
+            },
+            0u32,
+        )),
+        m if m & tetherly_core::BTN_X1 != 0 => Some((
+            if down {
+                MOUSEEVENTF_XDOWN
+            } else {
+                MOUSEEVENTF_XUP
+            },
+            1u32,
+        )),
+        m if m & tetherly_core::BTN_X2 != 0 => Some((
+            if down {
+                MOUSEEVENTF_XDOWN
+            } else {
+                MOUSEEVENTF_XUP
+            },
+            2u32,
+        )),
+        _ => None,
     }
 }
 
@@ -608,55 +806,12 @@ fn win_button_input(
     mask: u8,
     down: bool,
 ) -> Option<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    let (flags, mouse_data) = match mask {
-        m if m & tetherly_core::BTN_LEFT != 0 => (
-            if down {
-                MOUSEEVENTF_LEFTDOWN
-            } else {
-                MOUSEEVENTF_LEFTUP
-            },
-            0u32,
-        ),
-        m if m & tetherly_core::BTN_RIGHT != 0 => (
-            if down {
-                MOUSEEVENTF_RIGHTDOWN
-            } else {
-                MOUSEEVENTF_RIGHTUP
-            },
-            0u32,
-        ),
-        m if m & tetherly_core::BTN_MIDDLE != 0 => (
-            if down {
-                MOUSEEVENTF_MIDDLEDOWN
-            } else {
-                MOUSEEVENTF_MIDDLEUP
-            },
-            0u32,
-        ),
-        m if m & tetherly_core::BTN_X1 != 0 => (
-            if down {
-                MOUSEEVENTF_XDOWN
-            } else {
-                MOUSEEVENTF_XUP
-            },
-            1u32,
-        ),
-        m if m & tetherly_core::BTN_X2 != 0 => (
-            if down {
-                MOUSEEVENTF_XDOWN
-            } else {
-                MOUSEEVENTF_XUP
-            },
-            2u32,
-        ),
-        _ => return None,
-    };
-    Some(make_mouse_input(flags, 0, 0, mouse_data))
+    win_button_flags(mask, down)
+        .map(|(flags, mouse_data)| make_mouse_input(flags, 0, 0, mouse_data))
 }
 
 #[cfg(windows)]
-fn win_inject_wheel(dx: i16, dy: i16) -> usize {
+fn win_inject_wheel(dx: i16, dy: i16) -> (usize, u32) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
     let mut inputs = Vec::with_capacity(2);
     if dy != 0 {
@@ -668,8 +823,8 @@ fn win_inject_wheel(dx: i16, dy: i16) -> usize {
         inputs.push(make_mouse_input(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32));
     }
     let count = inputs.len();
-    send_win_inputs(&mut inputs);
-    count
+    let sent = send_win_inputs(&mut inputs);
+    (count, sent)
 }
 
 #[cfg(windows)]
@@ -707,16 +862,10 @@ fn win_key_input(
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC,
             },
         },
     }
-}
-
-#[cfg(windows)]
-fn win_inject_key(code: u16, down: bool, mods: u8) {
-    let mut inputs = [win_key_input(code, down, mods)];
-    send_win_inputs(&mut inputs);
 }
 
 #[cfg(any(windows, test))]
@@ -727,27 +876,27 @@ pub(super) fn key_batch_has_modifier(keys: &[(u16, bool, u8)]) -> bool {
 }
 
 #[cfg(windows)]
-fn win_inject_keys(keys: &[(u16, bool, u8)]) {
+fn win_inject_keys(keys: &[(u16, bool, u8)]) -> u32 {
     let mut inputs: Vec<_> = keys
         .iter()
         .map(|&(code, down, mods)| win_key_input(code, down, mods))
         .collect();
-    send_win_inputs(&mut inputs);
+    send_win_inputs(&mut inputs)
 }
 
 #[cfg(windows)]
-fn win_inject_unicode(codepoint: u32) -> usize {
+fn win_inject_unicode(codepoint: u32) -> (usize, u32) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     };
     let Some(plan) = windows_unicode_plan(codepoint) else {
-        return 0;
+        return (0, 0);
     };
     match plan {
         WindowsUnicodePlan::VirtualKey(vk) => {
-            win_inject_key(vk, true, 0);
-            win_inject_key(vk, false, 0);
-            2
+            let mut inputs = [win_key_input(vk, true, 0), win_key_input(vk, false, 0)];
+            let sent = send_win_inputs(&mut inputs);
+            (inputs.len(), sent)
         }
         WindowsUnicodePlan::Utf16Sequence(steps) => {
             let mut inputs: Vec<INPUT> = steps
@@ -764,22 +913,14 @@ fn win_inject_unicode(codepoint: u32) -> usize {
                                 KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
                             },
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC,
                         },
                     },
                 })
                 .collect();
             let count = inputs.len();
-            if !inputs.is_empty() {
-                unsafe {
-                    SendInput(
-                        inputs.len() as u32,
-                        inputs.as_mut_ptr(),
-                        std::mem::size_of::<INPUT>() as i32,
-                    );
-                }
-            }
-            count
+            let sent = send_win_inputs(&mut inputs);
+            (count, sent)
         }
     }
 }
@@ -836,6 +977,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                 let mut last_move: Option<(bool, i32, i32, std::time::Instant)> = None;
                 let mut last_slow_warn_ms: u64 = 0;
                 let mut buttons_down: u8 = 0;
+                let mut cursor_vanished_after_key = false;
                 let mut move_policy = WinMoveInjectionPolicy::from_env();
                 loop {
                     let (op, paired_btn, key_batch, pending_before, move_reset) = {
@@ -874,8 +1016,10 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                     let started = std::time::Instant::now();
                     let mut op_name = op.kind_name();
                     let mut ran_sendinput = true;
+                    let mut full_batch_sent = false;
                     let mut standalone_sendinput_move = false;
                     let mut is_mouse_sendinput_other = false;
+                    let mut forced_wake_only_while_degraded = false;
                     let mut batch_len: usize = 0;
                     let mut key_is_modifier = false;
                     match op {
@@ -890,108 +1034,239 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                         && ly == abs_y
                                         && at.elapsed() < MOVE_DEDUP_WINDOW
                             );
-                            let prev_buttons_down = buttons_down;
-                            let btn_opt = if let Some((mask, down)) = paired_btn {
-                                if down {
-                                    buttons_down |= mask;
-                                } else {
-                                    buttons_down &= !mask;
-                                }
+                            let paired = paired_btn.and_then(|(mask, down)| {
+                                win_button_input(mask, down).map(|btn_input| (mask, down, btn_input))
+                            });
+                            if let Some((_, down, _)) = paired {
                                 op_name = if down {
                                     "move_button_down"
                                 } else {
                                     "move_button_up"
                                 };
-                                win_button_input(mask, down)
-                            } else {
-                                None
-                            };
-                            let method = move_policy.choose(
-                                prev_buttons_down,
-                                paired_btn.is_some(),
+                            }
+                            let wake_needed = cursor_vanished_after_key;
+                            let plan = plan_win_move_dispatch(
+                                &move_policy,
+                                buttons_down,
+                                paired.is_some(),
                                 super::now_mono_ms(),
+                                is_dup,
+                                wake_needed,
                             );
-                            let mut inputs = Vec::with_capacity(2);
-                            if !is_dup {
-                                match method {
+                            forced_wake_only_while_degraded = plan.forced_wake_only_while_degraded;
+                            if !plan.skip_move {
+                                match plan.method {
                                     WinMoveMethod::SetCursorPos => {
-                                        unsafe {
-                                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                                        let moved_ok = unsafe {
+                                            windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                                                px, py,
+                                            ) != 0
+                                        };
+                                        if moved_ok {
+                                            last_move = Some((
+                                                is_virt,
+                                                abs_x,
+                                                abs_y,
+                                                std::time::Instant::now(),
+                                            ));
+                                            super::keymap_display::bump_cursor_baseline_epoch();
                                         }
-                                        last_move = Some((
-                                            is_virt,
-                                            abs_x,
-                                            abs_y,
-                                            std::time::Instant::now(),
-                                        ));
+                                        if let Some((mask, down, btn_input)) = paired {
+                                            let mut inputs = [btn_input];
+                                            batch_len = 1;
+                                            is_mouse_sendinput_other = true;
+                                            let sent = send_win_inputs(&mut inputs);
+                                            full_batch_sent = sent == 1;
+                                            if full_batch_sent {
+                                                if down {
+                                                    buttons_down |= mask;
+                                                } else {
+                                                    buttons_down &= !mask;
+                                                }
+                                            }
+                                        } else {
+                                            ran_sendinput = false;
+                                        }
                                     }
                                     WinMoveMethod::SendInput => {
-                                        if is_virt {
-                                            unsafe {
-                                                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                                        let mut move_inputs =
+                                            Vec::with_capacity(if wake_needed { 3 } else { 2 });
+                                        if wake_needed {
+                                            let mut cur_pt =
+                                                windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                                            if unsafe {
+                                                windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(
+                                                    &mut cur_pt,
+                                                )
+                                            } != 0
+                                                && (cur_pt.x, cur_pt.y) == (px, py)
+                                            {
+                                                if let Some((nudge_x, nudge_y)) = win_wake_nudge_abs(
+                                                    px,
+                                                    py,
+                                                    abs_x,
+                                                    abs_y,
+                                                    is_virt,
+                                                    active_rect,
+                                                    cached_screen_size(),
+                                                    cached_virtual_desktop_bounds(),
+                                                ) {
+                                                    move_inputs.push(make_mouse_input(
+                                                        flags, nudge_x, nudge_y, 0,
+                                                    ));
+                                                }
                                             }
                                         }
-                                        inputs.push(make_mouse_input(flags, abs_x, abs_y, 0));
+                                        move_inputs.push(make_mouse_input(flags, abs_x, abs_y, 0));
+                                        if is_virt {
+                                            let move_count = move_inputs.len();
+                                            let move_sent = send_win_inputs(&mut move_inputs);
+                                            if move_sent > 0 {
+                                                let mut actual =
+                                                    windows_sys::Win32::Foundation::POINT {
+                                                        x: 0,
+                                                        y: 0,
+                                                    };
+                                                if unsafe {
+                                                    windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(
+                                                        &mut actual,
+                                                    )
+                                                } != 0
+                                                    && (actual.x, actual.y) != (px, py)
+                                                {
+                                                    unsafe {
+                                                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                                                    }
+                                                }
+                                            }
+                                            let move_full = move_sent == move_count as u32;
+                                            if move_full {
+                                                last_move = Some((
+                                                    is_virt,
+                                                    abs_x,
+                                                    abs_y,
+                                                    std::time::Instant::now(),
+                                                ));
+                                                super::keymap_display::bump_cursor_baseline_epoch();
+                                                cursor_vanished_after_key = false;
+                                            }
+                                            if let Some((mask, down, btn_input)) = paired {
+                                                let mut btn_inputs = [btn_input];
+                                                let btn_sent = send_win_inputs(&mut btn_inputs);
+                                                batch_len = move_count + 1;
+                                                is_mouse_sendinput_other = true;
+                                                full_batch_sent = move_full && btn_sent == 1;
+                                                if btn_sent == 1 {
+                                                    if down {
+                                                        buttons_down |= mask;
+                                                    } else {
+                                                        buttons_down &= !mask;
+                                                    }
+                                                }
+                                            } else {
+                                                batch_len = move_count;
+                                                standalone_sendinput_move = true;
+                                                full_batch_sent = move_full;
+                                            }
+                                        } else {
+                                            let has_paired = paired.is_some();
+                                            if let Some((_, _, btn_input)) = paired {
+                                                move_inputs.push(btn_input);
+                                            }
+                                            batch_len = move_inputs.len();
+                                            standalone_sendinput_move = !has_paired;
+                                            is_mouse_sendinput_other = has_paired;
+                                            let sent = send_win_inputs(&mut move_inputs);
+                                            full_batch_sent = sent == batch_len as u32;
+                                            if full_batch_sent {
+                                                last_move = Some((
+                                                    is_virt,
+                                                    abs_x,
+                                                    abs_y,
+                                                    std::time::Instant::now(),
+                                                ));
+                                                super::keymap_display::bump_cursor_baseline_epoch();
+                                                cursor_vanished_after_key = false;
+                                                if let Some((mask, down, _)) = paired {
+                                                    if down {
+                                                        buttons_down |= mask;
+                                                    } else {
+                                                        buttons_down &= !mask;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            if let Some(btn_input) = btn_opt {
-                                inputs.push(btn_input);
-                            }
-                            if inputs.is_empty() {
-                                ran_sendinput = false;
-                            } else {
-                                batch_len = inputs.len();
-                                standalone_sendinput_move = !is_dup
-                                    && method == WinMoveMethod::SendInput
-                                    && btn_opt.is_none();
-                                is_mouse_sendinput_other = !standalone_sendinput_move;
-                                send_win_inputs(&mut inputs);
-                                if !is_dup && method == WinMoveMethod::SendInput {
-                                    last_move = Some((
-                                        is_virt,
-                                        abs_x,
-                                        abs_y,
-                                        std::time::Instant::now(),
-                                    ));
+                            } else if let Some((mask, down, btn_input)) = paired {
+                                let mut inputs = [btn_input];
+                                batch_len = 1;
+                                is_mouse_sendinput_other = true;
+                                let sent = send_win_inputs(&mut inputs);
+                                full_batch_sent = sent == 1;
+                                if full_batch_sent {
+                                    if down {
+                                        buttons_down |= mask;
+                                    } else {
+                                        buttons_down &= !mask;
+                                    }
                                 }
+                            } else {
+                                ran_sendinput = false;
                             }
                         }
                         InjectOp::Button { mask, down } => {
                             if let Some(btn_input) = win_button_input(mask, down) {
-                                if down {
-                                    buttons_down |= mask;
-                                } else {
-                                    buttons_down &= !mask;
-                                }
                                 batch_len = 1;
                                 is_mouse_sendinput_other = true;
-                                send_win_inputs(&mut [btn_input]);
+                                let sent = send_win_inputs(&mut [btn_input]);
+                                full_batch_sent = sent == 1;
+                                if full_batch_sent {
+                                    if down {
+                                        buttons_down |= mask;
+                                    } else {
+                                        buttons_down &= !mask;
+                                    }
+                                }
                             } else {
                                 ran_sendinput = false;
                             }
                         }
                         InjectOp::Wheel { dx, dy } => {
-                            batch_len = win_inject_wheel(dx, dy);
+                            let (count, sent) = win_inject_wheel(dx, dy);
+                            batch_len = count;
                             if batch_len == 0 {
                                 ran_sendinput = false;
                             } else {
                                 is_mouse_sendinput_other = true;
+                                full_batch_sent = sent == batch_len as u32;
                             }
                         }
                         InjectOp::Key { .. } => {
                             if let Some(ref keys) = key_batch {
                                 batch_len = keys.len();
                                 key_is_modifier = key_batch_has_modifier(keys);
-                                win_inject_keys(keys);
+                                let sent = win_inject_keys(keys);
+                                full_batch_sent = sent == batch_len as u32;
+                                if sent > 0 && keys.iter().any(|&(_, down, _)| down) {
+                                    cursor_vanished_after_key = true;
+                                    last_move = None;
+                                }
                             } else {
                                 ran_sendinput = false;
                             }
                         }
                         InjectOp::Unicode { codepoint } => {
-                            batch_len = win_inject_unicode(codepoint);
+                            let (count, sent) = win_inject_unicode(codepoint);
+                            batch_len = count;
                             if batch_len == 0 {
                                 ran_sendinput = false;
+                            } else {
+                                full_batch_sent = sent == batch_len as u32;
+                                if sent > 0 {
+                                    cursor_vanished_after_key = true;
+                                    last_move = None;
+                                }
                             }
                         }
                         InjectOp::SetTargetMonitorRect(rect) => {
@@ -1006,12 +1281,20 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                         INPUT_INJECT_MAX_US
                             .fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
                         let now = super::now_mono_ms();
-                        let transition = if standalone_sendinput_move {
-                            move_policy.record_sendinput_move(elapsed_us, now)
-                        } else if is_mouse_sendinput_other {
-                            move_policy.record_sendinput_other(elapsed_us, now)
-                        } else {
-                            None
+                        let transition = match classify_win_sendinput_telemetry(
+                            full_batch_sent,
+                            standalone_sendinput_move,
+                            is_mouse_sendinput_other,
+                            forced_wake_only_while_degraded,
+                            elapsed_us,
+                        ) {
+                            WinSendInputTelemetryKind::Move => {
+                                move_policy.record_sendinput_move(elapsed_us, now)
+                            }
+                            WinSendInputTelemetryKind::Other => {
+                                move_policy.record_sendinput_other(elapsed_us, now)
+                            }
+                            WinSendInputTelemetryKind::None => None,
                         };
                         if let Some(entered_degraded) = transition {
                             notify_input_degraded_changed(entered_degraded);
@@ -1111,11 +1394,70 @@ impl tetherly_core::InputSink for SystemInputSink {
 pub(crate) const TETHERLY_INJECTED_MAGIC: i64 = 0x5445_5448_4552_4C59; // "TETHERLY" in ASCII
 
 #[cfg(target_os = "macos")]
+static MAC_LAST_INJECTED_POS: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static MAC_CLICK_CHAIN: std::sync::Mutex<MacClickChain> = std::sync::Mutex::new(MacClickChain {
+    last_mask: 0,
+    last_down_ms: None,
+    last_pt: (0.0, 0.0),
+    click_count: 0,
+});
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct MacClickChain {
+    last_mask: u8,
+    last_down_ms: Option<u64>,
+    last_pt: (f64, f64),
+    click_count: i64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacClickChain {
+    pub(super) fn next_click_state(
+        &mut self,
+        mask: u8,
+        down: bool,
+        pt: (f64, f64),
+        now_ms: u64,
+    ) -> i64 {
+        const CHAIN_WINDOW_MS: u64 = 500;
+        const CHAIN_RADIUS_PT: f64 = 5.0;
+        if down {
+            let continues = self.last_mask == mask
+                && self.last_down_ms.is_some_and(|prev| {
+                    now_ms >= prev && now_ms.saturating_sub(prev) <= CHAIN_WINDOW_MS
+                })
+                && (pt.0 - self.last_pt.0).hypot(pt.1 - self.last_pt.1) <= CHAIN_RADIUS_PT;
+            self.click_count = if continues {
+                self.click_count.saturating_add(1).max(1)
+            } else {
+                1
+            };
+            self.last_mask = mask;
+            self.last_down_ms = Some(now_ms);
+            self.last_pt = pt;
+            self.click_count
+        } else if self.last_mask == mask && self.click_count > 0 {
+            self.click_count
+        } else {
+            1
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn mac_scroll_wheel_deltas(dx: i16, dy: i16) -> (i32, i32) {
+    (dx.saturating_neg() as i32, dy as i32)
+}
+
+#[cfg(target_os = "macos")]
 impl tetherly_core::InputSink for SystemInputSink {
     fn move_abs(&mut self, x: i32, y: i32) {
         use objc2_core_foundation::CGPoint;
         use objc2_core_graphics::{
-            CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
+            CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
         };
 
         let target_rect = if HAS_TARGET_MONITOR_RECT.load(std::sync::atomic::Ordering::Acquire) {
@@ -1127,19 +1469,30 @@ impl tetherly_core::InputSink for SystemInputSink {
             let (ix, iy) = monitor_norm_to_pixel(x, y, mon);
             (ix as f64, iy as f64)
         } else {
-            let (w, h) = cached_screen_size();
+            let (vx, vy, vw, vh) = cached_virtual_desktop_bounds();
             // Round to nearest: must mirror the controller engine's rounded
             // norm/denorm, else each round trip truncates in one direction and
             // repeated crossings walk the cursor (production bug).
-            let cx = (x.clamp(0, tetherly_core::SCREEN_UNITS) as f64
-                * (w.saturating_sub(1) as f64)
-                / (tetherly_core::SCREEN_UNITS as f64))
-                .round();
-            let cy = (y.clamp(0, tetherly_core::SCREEN_UNITS) as f64
-                * (h.saturating_sub(1) as f64)
-                / (tetherly_core::SCREEN_UNITS as f64))
-                .round();
+            let cx = vx as f64
+                + (x.clamp(0, tetherly_core::SCREEN_UNITS) as f64 * (vw.saturating_sub(1) as f64)
+                    / (tetherly_core::SCREEN_UNITS as f64))
+                    .round();
+            let cy = vy as f64
+                + (y.clamp(0, tetherly_core::SCREEN_UNITS) as f64 * (vh.saturating_sub(1) as f64)
+                    / (tetherly_core::SCREEN_UNITS as f64))
+                    .round();
             (cx, cy)
+        };
+        let (dx, dy) = {
+            let mut guard = MAC_LAST_INJECTED_POS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delta = match *guard {
+                Some((prev_x, prev_y)) => (px - prev_x, py - prev_y),
+                None => (0.0, 0.0),
+            };
+            *guard = Some((px, py));
+            delta
         };
         let pt = CGPoint { x: px, y: py };
 
@@ -1165,6 +1518,20 @@ impl tetherly_core::InputSink for SystemInputSink {
             }
             CGEvent::set_integer_value_field(
                 Some(&event),
+                CGEventField::MouseEventDeltaX,
+                dx.round() as i64,
+            );
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::MouseEventDeltaY,
+                dy.round() as i64,
+            );
+            let held_keys = INJECTED_MODIFIER_KEYS.load(std::sync::atomic::Ordering::SeqCst);
+            let mod_flags =
+                CGEventFlags::from_bits_truncate(mac_modifier_flags_from_held_keys(held_keys));
+            CGEvent::set_flags(Some(&event), mod_flags);
+            CGEvent::set_integer_value_field(
+                Some(&event),
                 CGEventField::EventSourceUserData,
                 TETHERLY_INJECTED_MAGIC,
             );
@@ -1174,7 +1541,7 @@ impl tetherly_core::InputSink for SystemInputSink {
 
     fn button(&mut self, mask: u8, down: bool) {
         use objc2_core_graphics::{
-            CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
+            CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
         };
 
         const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
@@ -1227,17 +1594,35 @@ impl tetherly_core::InputSink for SystemInputSink {
             ),
             _ => return,
         };
-        let held = INJECTED_BUTTONS_DOWN.load(std::sync::atomic::Ordering::SeqCst);
-        INJECTED_BUTTONS_DOWN.store(
-            next_injected_buttons(held, mask, down),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        if down {
+            INJECTED_BUTTONS_DOWN.fetch_or(mask, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            INJECTED_BUTTONS_DOWN.fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+        }
 
-        let (cx, cy) = cursor_pos();
-        let pt = objc2_core_foundation::CGPoint {
-            x: cx as objc2_core_foundation::CGFloat,
-            y: cy as objc2_core_foundation::CGFloat,
+        let (px, py) = {
+            let last = *MAC_LAST_INJECTED_POS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match last {
+                Some(pos) => pos,
+                None => {
+                    if let Some(ev) = CGEvent::new(None) {
+                        let loc = CGEvent::location(Some(&ev));
+                        (loc.x, loc.y)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+            }
         };
+        let click_state = {
+            let mut chain = MAC_CLICK_CHAIN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            chain.next_click_state(mask, down, (px, py), super::now_mono_ms())
+        };
+        let pt = objc2_core_foundation::CGPoint { x: px, y: py };
         if let Some(event) = CGEvent::new_mouse_event(None, ev_type, pt, btn) {
             if let Some(btn_num) = button_number {
                 CGEvent::set_integer_value_field(
@@ -1248,6 +1633,15 @@ impl tetherly_core::InputSink for SystemInputSink {
             }
             CGEvent::set_integer_value_field(
                 Some(&event),
+                CGEventField::MouseEventClickState,
+                click_state,
+            );
+            let held_keys = INJECTED_MODIFIER_KEYS.load(std::sync::atomic::Ordering::SeqCst);
+            let mod_flags =
+                CGEventFlags::from_bits_truncate(mac_modifier_flags_from_held_keys(held_keys));
+            CGEvent::set_flags(Some(&event), mod_flags);
+            CGEvent::set_integer_value_field(
+                Some(&event),
                 CGEventField::EventSourceUserData,
                 TETHERLY_INJECTED_MAGIC,
             );
@@ -1256,17 +1650,24 @@ impl tetherly_core::InputSink for SystemInputSink {
     }
 
     fn wheel(&mut self, dx: i16, dy: i16) {
-        use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapLocation, CGScrollEventUnit};
+        use objc2_core_graphics::{
+            CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGScrollEventUnit,
+        };
 
+        let (wheel_x, wheel_y) = mac_scroll_wheel_deltas(dx, dy);
         let wheel_count = if dx != 0 { 2 } else { 1 };
         if let Some(event) = CGEvent::new_scroll_wheel_event2(
             None,
             CGScrollEventUnit::Line,
             wheel_count,
-            dy as i32,
-            dx as i32,
+            wheel_y,
+            wheel_x,
             0,
         ) {
+            let held_keys = INJECTED_MODIFIER_KEYS.load(std::sync::atomic::Ordering::SeqCst);
+            let mod_flags =
+                CGEventFlags::from_bits_truncate(mac_modifier_flags_from_held_keys(held_keys));
+            CGEvent::set_flags(Some(&event), mod_flags);
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::EventSourceUserData,
@@ -1366,6 +1767,9 @@ impl tetherly_core::InputSink for SystemInputSink {
         let has_rect = rect.is_some();
         *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
         HAS_TARGET_MONITOR_RECT.store(has_rect, std::sync::atomic::Ordering::Release);
+        *MAC_LAST_INJECTED_POS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -1457,7 +1861,7 @@ pub(super) fn injected_move_kind(buttons_down: u8) -> InjectedMoveKind {
 }
 
 /// Next value of the injected-button tracker after a button event.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) fn next_injected_buttons(state: u8, mask: u8, down: bool) -> u8 {
     if down {
         state | mask
@@ -1475,16 +1879,34 @@ pub(super) fn next_injected_buttons(state: u8, mask: u8, down: bool) -> u8 {
 pub(super) static INJECTED_MODIFIER_KEYS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
-/// Pure per-key modifier tracker so releasing Left Shift while Right Shift is
-/// still held preserves `MaskShift` (`1 << 17`), avoiding dual-side clobber.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn injected_flags_from_held_keys(held: u32, code: u16, down: bool) -> (u64, u32) {
+pub(super) fn mac_modifier_flags_from_held_keys(active_for_post: u32) -> u64 {
     // Standard CGEventFlags masks (same numeric bits across all macOS SDKs).
     const MASK_SHIFT: u64 = 1 << 17;
     const MASK_CTRL: u64 = 1 << 18;
     const MASK_ALT: u64 = 1 << 19;
     const MASK_CMD: u64 = 1 << 20;
 
+    let mut flags = 0u64;
+    if active_for_post & ((1 << 0) | (1 << 1) | (1 << 2)) != 0 {
+        flags |= MASK_SHIFT;
+    }
+    if active_for_post & ((1 << 3) | (1 << 4) | (1 << 5)) != 0 {
+        flags |= MASK_CTRL;
+    }
+    if active_for_post & ((1 << 6) | (1 << 7) | (1 << 8)) != 0 {
+        flags |= MASK_ALT;
+    }
+    if active_for_post & ((1 << 9) | (1 << 10)) != 0 {
+        flags |= MASK_CMD;
+    }
+    flags
+}
+
+/// Pure per-key modifier tracker so releasing Left Shift while Right Shift is
+/// still held preserves `MaskShift` (`1 << 17`), avoiding dual-side clobber.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn injected_flags_from_held_keys(held: u32, code: u16, down: bool) -> (u64, u32) {
     let key_bit = match code {
         0x10 => 1 << 0,
         0xA0 => 1 << 1,
@@ -1512,20 +1934,10 @@ pub(super) fn injected_flags_from_held_keys(held: u32, code: u16, down: bool) ->
     } else {
         next_held
     };
-    let mut flags = 0u64;
-    if active_for_post & ((1 << 0) | (1 << 1) | (1 << 2)) != 0 {
-        flags |= MASK_SHIFT;
-    }
-    if active_for_post & ((1 << 3) | (1 << 4) | (1 << 5)) != 0 {
-        flags |= MASK_CTRL;
-    }
-    if active_for_post & ((1 << 6) | (1 << 7) | (1 << 8)) != 0 {
-        flags |= MASK_ALT;
-    }
-    if active_for_post & ((1 << 9) | (1 << 10)) != 0 {
-        flags |= MASK_CMD;
-    }
-    (flags, next_held)
+    (
+        mac_modifier_flags_from_held_keys(active_for_post),
+        next_held,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2147,5 +2559,193 @@ mod tests {
             vec![(0x41, false, 0)]
         );
         assert_eq!(q.pop(), Some(InjectOp::Move { x: 50, y: 60 }));
+    }
+
+    #[test]
+    fn post_key_wake_plan_and_telemetry_respect_degraded_backoff() {
+        let mut p = WinMoveInjectionPolicy::default();
+        assert_eq!(
+            p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, 1_000),
+            Some(true)
+        );
+        assert!(p.is_degraded());
+
+        // Inside backoff window, normal hover uses SetCursorPos; post-key wake forces SendInput
+        // and bypasses is_dup.
+        let plan = plan_win_move_dispatch(&p, 0, false, 1_100, true, true);
+        assert_eq!(plan.normal_method, WinMoveMethod::SetCursorPos);
+        assert_eq!(plan.method, WinMoveMethod::SendInput);
+        assert!(!plan.skip_move);
+        assert!(plan.forced_wake_only_while_degraded);
+
+        // Slow forced wake while degraded must NOT feed record_sendinput_move/other (keeps stage=0).
+        assert_eq!(
+            classify_win_sendinput_telemetry(
+                true,
+                true,
+                false,
+                plan.forced_wake_only_while_degraded,
+                WIN_SENDINPUT_RECOVER_US + 5_000,
+            ),
+            WinSendInputTelemetryKind::None
+        );
+
+        // Fast forced wake still counts toward recovery.
+        assert_eq!(
+            classify_win_sendinput_telemetry(
+                true,
+                true,
+                false,
+                plan.forced_wake_only_while_degraded,
+                WIN_SENDINPUT_RECOVER_US,
+            ),
+            WinSendInputTelemetryKind::Move
+        );
+
+        // Failed SendInput (incomplete batch / UIPI) never feeds move policy.
+        assert_eq!(
+            classify_win_sendinput_telemetry(false, true, false, false, 5),
+            WinSendInputTelemetryKind::None
+        );
+        assert_eq!(
+            classify_win_sendinput_telemetry(false, false, true, false, 5),
+            WinSendInputTelemetryKind::None
+        );
+
+        // Forced wake also overrides paired_btn while degraded.
+        let paired_wake = plan_win_move_dispatch(&p, 0, true, 1_100, false, true);
+        assert_eq!(paired_wake.normal_method, WinMoveMethod::SetCursorPos);
+        assert_eq!(paired_wake.method, WinMoveMethod::SendInput);
+        assert!(!paired_wake.forced_wake_only_while_degraded);
+    }
+
+    #[test]
+    fn inject_queue_preserves_release_ops_over_non_release_when_full() {
+        let mut q = InjectQueue::with_capacity(3);
+        q.push(InjectOp::Button {
+            mask: tetherly_core::BTN_LEFT,
+            down: false,
+        });
+        q.push(InjectOp::Key {
+            code: 0x41,
+            down: true,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x42,
+            down: false,
+            mods: 0,
+        });
+        // Queue is full of discrete ops; pushing KeyDown must evict the older non-release KeyDown,
+        // keeping both release ops intact.
+        q.push(InjectOp::Key {
+            code: 0x43,
+            down: true,
+            mods: 0,
+        });
+        let drained: Vec<InjectOp> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(
+            drained,
+            vec![
+                InjectOp::Button {
+                    mask: tetherly_core::BTN_LEFT,
+                    down: false,
+                },
+                InjectOp::Key {
+                    code: 0x42,
+                    down: false,
+                    mods: 0,
+                },
+                InjectOp::Key {
+                    code: 0x43,
+                    down: true,
+                    mods: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn paired_btn_mask_validation_rejects_unknown_bits_and_maps_valid_masks() {
+        assert_eq!(win_button_flags(0, true), None);
+        assert_eq!(win_button_flags(0x20, false), None);
+        assert_eq!(
+            win_button_flags(tetherly_core::BTN_LEFT, true),
+            Some((0x0002, 0))
+        );
+        assert_eq!(
+            win_button_flags(tetherly_core::BTN_LEFT, false),
+            Some((0x0004, 0))
+        );
+        assert_eq!(
+            win_button_flags(tetherly_core::BTN_X1, true),
+            Some((0x0080, 1))
+        );
+        assert_eq!(
+            win_button_flags(tetherly_core::BTN_X2, false),
+            Some((0x0100, 2))
+        );
+    }
+
+    #[test]
+    fn win_multimon_roaming_and_wake_nudge_mapping() {
+        let primary = (1920, 1080);
+        let virt = (-1920, 0, 3840, 1080);
+        let (is_virt, px, py, abs_x, abs_y) =
+            win_move_target_from_bounds(0, 5_000, None, primary, virt);
+        assert!(is_virt);
+        assert_eq!((px, py), (-1920, 540));
+        assert_eq!(abs_x, 0);
+        assert!((abs_y - 32_768).abs() <= 35);
+
+        let nudge = win_wake_nudge_abs(px, py, abs_x, abs_y, is_virt, None, primary, virt);
+        assert!(nudge.is_some());
+        assert_ne!(nudge.unwrap(), (abs_x, abs_y));
+
+        // Single-monitor stays non-virtual-desk.
+        let (is_virt_single, px_s, py_s, _, _) =
+            win_move_target_from_bounds(5_000, 5_000, None, primary, (0, 0, 1920, 1080));
+        assert!(!is_virt_single);
+        assert_eq!((px_s, py_s), (960, 540));
+    }
+
+    #[test]
+    fn mac_click_chain_and_hscroll_negation_helpers() {
+        let mut chain = MacClickChain::default();
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, true, (100.0, 200.0), 1_000),
+            1
+        );
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, false, (100.0, 200.0), 1_040),
+            1
+        );
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, true, (103.0, 202.0), 1_300),
+            2
+        );
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, false, (103.0, 202.0), 1_340),
+            2
+        );
+        // Outside 5.0 pt radius resets to 1.
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, true, (120.0, 202.0), 1_450),
+            1
+        );
+        // Outside 500ms window resets to 1.
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_LEFT, true, (120.0, 202.0), 2_000),
+            1
+        );
+        // Different button resets to 1.
+        assert_eq!(
+            chain.next_click_state(tetherly_core::BTN_RIGHT, true, (120.0, 202.0), 2_100),
+            1
+        );
+
+        assert_eq!(mac_scroll_wheel_deltas(3, -2), (-3, -2));
+        assert_eq!(mac_scroll_wheel_deltas(-5, 4), (5, 4));
+        assert_eq!(mac_scroll_wheel_deltas(i16::MIN, 0), (i16::MAX as i32, 0));
     }
 }

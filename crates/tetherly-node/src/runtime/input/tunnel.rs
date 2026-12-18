@@ -254,7 +254,7 @@ impl Node {
         {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.set_edge(target_edge);
-            let (ew, eh) = crate::platform::screen_size();
+            let (_, _, ew, eh) = crate::platform::cached_virtual_desktop_bounds();
             engine.resize(ew.max(1), eh.max(1));
         }
 
@@ -295,12 +295,16 @@ impl Node {
         // the local capture hook, so no feedback loop.
         if let (Some(ex), Some(ey)) = (clamped_entry_x, clamped_entry_y) {
             let (sw, sh) = crate::platform::screen_size();
+            let (vx, vy, vw, vh) = crate::platform::cached_virtual_desktop_bounds();
             let px = ex.clamp(0, sw.saturating_sub(1));
             let py = ey.clamp(0, sh.saturating_sub(1));
             crate::platform::warp_mouse_position(px, py);
             {
                 let mut sink = self.shared.input_sink.lock().expect("sink");
-                sink.cursor = (px, py);
+                sink.cursor = (
+                    Self::px_to_screen_units(px - vx, vw.max(1) as u32),
+                    Self::px_to_screen_units(py - vy, vh.max(1) as u32),
+                );
             }
             self.record_audit(
                 AuditCategory::Config,
@@ -486,13 +490,14 @@ impl Node {
                 .clear();
             if self.input_engine_seat() == CursorSeat::Remote {
                 self.rescue_seat_to_local(false);
+            } else {
+                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                self.emit(UiEvent::input_seat_changed(
+                    "local",
+                    false,
+                    Some(peer_str.clone()),
+                ));
             }
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-            self.emit(UiEvent::input_seat_changed(
-                "local",
-                false,
-                Some(peer_str.clone()),
-            ));
 
             self.emit(UiEvent::input_tunnel_session_closed(
                 &frame.session_id,
@@ -734,7 +739,9 @@ impl Node {
             // roaming machinery (push-back / Leave / rescue), not the sweep.
             // Stranded Remote seats are still cleaned by the watcher's
             // reconcile (it keys on channel state, not this slot).
-            let roaming = self.input_engine_seat() == CursorSeat::Remote;
+            let roaming = self.input_engine_seat() == CursorSeat::Remote
+                || (session.role == InputTunnelRole::Target
+                    && self.input_seat() == Some(CursorSeat::Remote));
             if policy.idle_timeout_secs == 0 || roaming {
                 false
             } else {
@@ -945,7 +952,7 @@ impl Node {
         // fresh edge crossing — production showed the cursor emerging
         // mid-screen instead of at the mapped entry. Frames buffered across
         // the session boundary belong to the dead session too.
-        {
+        let cleared_remote_engine = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             if engine.seat() == CursorSeat::Remote {
                 engine.clear_stale_remote();
@@ -954,14 +961,31 @@ impl Node {
                     .lock()
                     .expect("buffered")
                     .clear();
-                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-                self.emit(UiEvent::input_seat_changed(
-                    "local",
-                    true,
-                    Some(peer_str.clone()),
-                ));
-                info!(%peer_id, "tunnel attach: cleared stale remote seat; next edge push crosses fresh");
+                true
+            } else {
+                false
             }
+        };
+        let was_remote_seat = {
+            let mut seat = self.shared.input_seat.lock().expect("seat");
+            let was = *seat == Some(CursorSeat::Remote);
+            if cleared_remote_engine || was {
+                *seat = Some(CursorSeat::Local);
+            }
+            was
+        };
+        if cleared_remote_engine || was_remote_seat {
+            self.emit(UiEvent::input_seat_changed(
+                "local",
+                true,
+                Some(peer_str.clone()),
+            ));
+            info!(
+                %peer_id,
+                cleared_remote_engine,
+                was_remote_seat,
+                "tunnel attach: reset stale remote seat to local; next edge push crosses fresh"
+            );
         }
         if let Err(e) = self.open_input_settled(&peer_id).await {
             // A takeover demotes the peer right as this dial races its
@@ -1208,6 +1232,7 @@ impl Node {
         // until the next seat change; a Leave+Enter cycle flushes all held
         // inputs on the client and re-enters at the same position.
         let prev_policy = self.input_policy();
+        let was_inbound_blocked = self.is_input_inbound_blocked();
         let keymap_changed = prev_policy.keymap != policy.keymap;
         let lock_mode_changed = prev_policy.lock_mode != policy.lock_mode;
         save_input_policy(&self.shared.cfg.data_dir, &policy)
@@ -1232,15 +1257,25 @@ impl Node {
         if self.is_input_capture_active() {
             crate::platform::hotkeys::set_hotkey_release_enabled(policy.hotkey_release_enabled);
         }
-        self.shared
-            .input_engine
-            .lock()
-            .expect("engine")
-            .set_edge(policy.resolved_edge());
+        if let Some(edge) = policy
+            .edge
+            .as_deref()
+            .and_then(|e| e.parse::<tetherly_core::ScreenEdge>().ok())
+        {
+            self.shared
+                .input_engine
+                .lock()
+                .expect("engine")
+                .set_edge(edge);
+        }
 
         if !policy.enabled && self.input_engine_seat() == CursorSeat::Remote {
-            let (cx, cy) = self.rescue_seat_to_local(false);
-            crate::platform::warp_mouse_position(cx, cy);
+            let _ = self.rescue_seat_to_local(false);
+        } else if !was_inbound_blocked
+            && self.is_input_inbound_blocked()
+            && self.active_tunnel_role() == Some(InputTunnelRole::Target)
+        {
+            self.notify_and_release_target_inbound_blocked();
         } else if lock_mode_changed && self.input_lock_snapshot().locked {
             let peer = self
                 .shared
@@ -1416,7 +1451,7 @@ impl Node {
         {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.set_edge(target_edge);
-            let (ew, eh) = crate::platform::screen_size();
+            let (_, _, ew, eh) = crate::platform::cached_virtual_desktop_bounds();
             engine.resize(ew.max(1), eh.max(1));
         }
         let now_ms = self.shared.clock.unix_ms();
@@ -1431,7 +1466,7 @@ impl Node {
             .expect("active_input_tunnel");
         let needs_sync = match guard.as_ref() {
             Some(s) => s.role == InputTunnelRole::Target && s.peer_id != peer_str,
-            None => false,
+            None => true,
         };
         if needs_sync {
             let req_edge: DisplayEdge = target_edge.opposite().into();

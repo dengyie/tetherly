@@ -185,6 +185,30 @@ impl Node {
         if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
             return Err(tetherly_net::NetError::Handshake);
         }
+        let settled_for_peer = |node: &Node| {
+            node.input_channel_open_sync()
+                && node
+                    .shared
+                    .input_out_peer
+                    .lock()
+                    .expect("input_out_peer")
+                    .as_ref()
+                    .is_none_or(|p| p == peer)
+        };
+        if !settled_for_peer(self) {
+            self.open_input(peer).await?;
+            while self.shared.input_dialing.load(Ordering::SeqCst)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+                return Err(tetherly_net::NetError::Handshake);
+            }
+            if !settled_for_peer(self) {
+                return Err(tetherly_net::NetError::Handshake);
+            }
+        }
         Ok(())
     }
 
@@ -255,6 +279,7 @@ impl Node {
             .expect("engine")
             .on_peer_gone();
         *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+        *self.shared.input_wheel_rem.lock().expect("input_wheel_rem") = (0.0, 0.0);
         // An operator-ordered stop ends the tunnel grant too — a stale
         // Target role would keep hijacking local mouse events into the
         // reverse-arming branch after the stop (production 2026-11-11).
@@ -272,7 +297,9 @@ impl Node {
     pub fn arm_input_capture(&self) {
         if let Ok(guard) = self.shared.input_hook_control.lock() {
             if let Some(ref control) = *guard {
-                let _ = control.set_keyboard(true);
+                if self.input_engine_seat() == CursorSeat::Remote {
+                    let _ = control.set_keyboard(true);
+                }
             }
         }
     }
@@ -286,28 +313,41 @@ impl Node {
     /// Seat moved to Remote: park the physical cursor and arm capture.
     /// `hide_first` hides the local cursor before the park warp.
     pub(super) fn enter_remote_seat_capture(&self, park_x: i32, park_y: i32, hide_first: bool) {
-        if hide_first {
-            self.trace_input("cursor_hide", "before park warp");
-            if let Ok(guard) = self.shared.input_hook_control.lock() {
-                if let Some(ref control) = *guard {
-                    control.hide_cursor();
+        {
+            let guard = self.shared.input_hook_control.lock();
+            if hide_first {
+                self.trace_input("cursor_hide", "before park warp");
+                if let Ok(ref g) = guard {
+                    if let Some(ref control) = **g {
+                        control.hide_cursor();
+                    }
+                }
+            }
+            tracing::debug!(park_x, park_y, "park warp before remote roaming");
+            self.trace_input("park_warp", format!("({park_x},{park_y})"));
+            crate::platform::warp_mouse_position_dismiss_hover(park_x, park_y);
+            if !hide_first {
+                self.trace_input("cursor_hide", "with capture arm");
+            }
+            if let Ok(ref g) = guard {
+                if let Some(ref control) = **g {
+                    if self.input_engine_seat() == CursorSeat::Remote {
+                        let _ = control.set_keyboard(true);
+                    } else if hide_first {
+                        let _ = control.set_keyboard(false);
+                    }
                 }
             }
         }
-        tracing::debug!(park_x, park_y, "park warp before remote roaming");
-        self.trace_input("park_warp", format!("({park_x},{park_y})"));
-        crate::platform::warp_mouse_position_dismiss_hover(park_x, park_y);
-        if !hide_first {
-            self.trace_input("cursor_hide", "with capture arm");
-        }
-        self.arm_input_capture();
         self.schedule_keyboard_blocked_check();
     }
 
     /// Seat returned to Local: disarm capture and put the cursor back at
-    /// the engine's local position. `restore_last` warps home before the
-    /// cursor is shown again.
-    pub(super) fn leave_remote_seat_capture(&self, x: i32, y: i32, restore_last: bool) {
+    /// the engine's local position `(lx, ly)` translated by virtual-desktop origin.
+    /// `restore_last` warps home before the cursor is shown again.
+    pub(super) fn leave_remote_seat_capture(&self, lx: i32, ly: i32, restore_last: bool) {
+        let (vx, vy, _, _) = crate::platform::cached_virtual_desktop_bounds();
+        let (x, y) = (lx + vx, ly + vy);
         if restore_last {
             self.trace_input("return_warp", format!("({x},{y})"));
             crate::platform::warp_mouse_position(x, y);
@@ -353,7 +393,7 @@ impl Node {
         // Move, never clone: HookControl is Copy on Windows (clippy
         // clone_on_copy) and Clone-only on macOS; `control` is not used again.
         *self.shared.input_hook_control.lock().expect("hook_control") = Some(control);
-        let (w, h) = crate::platform::screen_size();
+        let (_, _, vw, vh) = crate::platform::cached_virtual_desktop_bounds();
         {
             let initial_edge = self
                 .input_policy()
@@ -374,7 +414,7 @@ impl Node {
                 })
                 .unwrap_or(tetherly_core::ScreenEdge::Right);
             let mut engine = self.shared.input_engine.lock().expect("engine");
-            engine.resize(w.max(1), h.max(1));
+            engine.resize(vw.max(1), vh.max(1));
             engine.set_edge(initial_edge);
         }
         let node = self.clone_handle();
@@ -399,9 +439,7 @@ impl Node {
                 // than wedging input sharing until process restart. Events are
                 // paced by real user input, so retrying cannot busy-spin.
                 let mut cur_ev = ev;
-                let mut seat_hint;
                 loop {
-                    seat_hint = None;
                     match cur_ev {
                         crate::platform::RawInput::Move {
                             mut x,
@@ -437,10 +475,13 @@ impl Node {
                                     .input_capture_coalesced
                                     .fetch_add(cap_coalesced, std::sync::atomic::Ordering::Relaxed);
                             }
-                            let (mw, mh) = crate::platform::cached_screen_size();
-                            let (w, h) = (mw.max(1), mh.max(1));
+                            let (vx, vy, vw, vh) = crate::platform::cached_virtual_desktop_bounds();
+                            let (pw, ph) = crate::platform::cached_screen_size();
+                            let (w, h) = (vw.max(1), vh.max(1));
+                            let (pw, ph) = (pw.max(1), ph.max(1));
+                            let (local_x, local_y) = (x.saturating_sub(vx), y.saturating_sub(vy));
                             let (res_ok, seat_after_delta) =
-                                match node.drive_input_delta_with_seat(x, y, dx, dy, w, h) {
+                                match node.drive_input_delta_with_seat(local_x, local_y, dx, dy, w, h) {
                                     Ok((_edge, seat)) => (true, seat),
                                     Err(e) => {
                                         if node.input_engine_seat() == CursorSeat::Remote {
@@ -454,11 +495,19 @@ impl Node {
                                             let _ = node.send_input_events(events, "hook_rescue");
                                             *node.shared.input_seat.lock().expect("seat") =
                                                 Some(CursorSeat::Local);
+                                            *node
+                                                .shared
+                                                .input_wheel_rem
+                                                .lock()
+                                                .expect("input_wheel_rem") = (0.0, 0.0);
+                                            node.leave_remote_seat_capture(
+                                                cx,
+                                                cy,
+                                                Node::CURSOR_HIDE_AROUND_WARPS,
+                                            );
                                             node.release_input_tunnel_local(
                                                 "emergency rescue to local",
                                             );
-                                            node.disarm_input_capture();
-                                            crate::platform::warp_mouse_position(cx, cy);
                                             node.emit(UiEvent::input_seat_changed(
                                                 "local", false, None,
                                             ));
@@ -467,7 +516,6 @@ impl Node {
                                     }
                                 };
                             let _ = res_ok;
-                            seat_hint = Some(seat_after_delta);
                             // Deskflow MSWindowsComputer::onMouseMove
                             // alignment: while roaming Remote on the Windows
                             // hook-diff pipeline, pull the physical cursor
@@ -496,14 +544,17 @@ impl Node {
                             // drifts outside the center deadband (w/4, h/4) so 1000Hz+
                             // mice do not suffer warp-echo races. On Windows, WH_MOUSE_LL
                             // returning 1 already pins the physical cursor at park center.
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = (pw, ph, seat_after_delta);
                             #[cfg(target_os = "macos")]
                             if (dx, dy) != (0, 0) && seat_after_delta == CursorSeat::Remote
                             {
-                                if let Some((rx, ry)) = node.roaming_recenter_target(w, h) {
+                                if let Some((rx, ry)) = node.roaming_recenter_target(pw, ph) {
                                     let (cur_x, cur_y) = (x, y);
                                     if crate::platform::mac_roaming_recenter_needed(
-                                        cur_x, cur_y, rx, ry, w, h,
-                                    ) {
+                                        cur_x, cur_y, rx, ry, pw, ph,
+                                    ) && !crate::platform::warp_marker_fresh()
+                                    {
                                         crate::platform::warp_mouse_position(rx, ry);
                                     }
                                 }
@@ -596,10 +647,22 @@ impl Node {
                             };
                             let _ = node.send_input_events(events, "guard_force_local");
                             *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                            *node
+                                .shared
+                                .input_wheel_rem
+                                .lock()
+                                .expect("input_wheel_rem") = (0.0, 0.0);
+                            node.leave_remote_seat_capture(
+                                cx,
+                                cy,
+                                Node::CURSOR_HIDE_AROUND_WARPS,
+                            );
                             node.release_input_tunnel_local("emergency rescue to local");
-                            node.disarm_input_capture();
-                            crate::platform::warp_mouse_position(cx, cy);
-                            node.emit(UiEvent::input_seat_changed("local", true, None));
+                            node.emit(UiEvent::input_seat_changed(
+                                "local",
+                                node.input_channel_open_sync(),
+                                None,
+                            ));
                             if node.notify_config().banners_enabled {
                                 crate::platform::show_system_toast(
                                     "Tetherly",
@@ -617,8 +680,7 @@ impl Node {
                 // The keyboard hook records real keystrokes: arm it only for
                 // the remote seat, disarm the moment the cursor comes home.
                 // Check canonical atomic HookControl state to prevent shadow-variable desync.
-                let remote =
-                    seat_hint.unwrap_or_else(|| node.input_engine_seat()) == CursorSeat::Remote;
+                let remote = node.input_engine_seat() == CursorSeat::Remote;
                 let is_armed = node.is_keyboard_armed();
                 if remote != is_armed {
                     if remote {
@@ -680,18 +742,26 @@ impl Node {
             .lock()
             .expect("buffered")
             .clear();
-        let (cx, cy) = {
+        let (leave_events, (cx, cy)) = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.force_local();
-            engine.local_pos()
+            (engine.drain(), engine.local_pos())
         };
+        if self.input_channel_open_sync() && !leave_events.is_empty() {
+            let _ = self.send_input_events(leave_events, "rescue_force_local");
+        }
         *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+        *self.shared.input_wheel_rem.lock().expect("input_wheel_rem") = (0.0, 0.0);
         // Warp home before the release restores the cursor (v0.2.48).
         self.leave_remote_seat_capture(cx, cy, Self::CURSOR_HIDE_AROUND_WARPS);
         if release_grant {
             self.release_input_tunnel_local("stranded remote seat rescued");
         }
-        self.emit(UiEvent::input_seat_changed("local", false, None));
+        self.emit(UiEvent::input_seat_changed(
+            "local",
+            self.input_channel_open_sync(),
+            None,
+        ));
         self.trace_input(
             "rescue",
             format!("seat forced local release_grant={release_grant} park=({cx},{cy})"),
@@ -743,9 +813,7 @@ impl Node {
         {
             return false;
         }
-        let (cx, cy) = self.rescue_seat_to_local(true);
-        crate::platform::warp_mouse_position(cx, cy);
-        self.emit(UiEvent::input_seat_changed("local", false, None));
+        let _ = self.rescue_seat_to_local(true);
         tracing::info!(
             "watcher: stranded remote seat rescued (remote seat with no outbound channel and no grace)"
         );

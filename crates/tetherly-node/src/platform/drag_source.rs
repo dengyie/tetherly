@@ -179,10 +179,12 @@ pub fn run_drag_source_process(ui_port: u16, drag_id: u64, session: u64) -> i32 
     // Watchdog: independent of the main (OLE) thread, so a wedged drag loop
     // can never leak the helper. It reports and exits on its own.
     let finished = Arc::new(AtomicBool::new(false));
+    let injected = Arc::new(AtomicBool::new(false));
     {
         let status = status.clone();
         let ticks = ticks.clone();
         let finished = finished.clone();
+        let injected = injected.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut terminal_since: Option<Instant> = None;
@@ -225,6 +227,9 @@ pub fn run_drag_source_process(ui_port: u16, drag_id: u64, session: u64) -> i32 
                         wakes = ticks.wakes.load(Ordering::Relaxed),
                         "drag source watchdog: exiting"
                     );
+                    if injected.load(Ordering::SeqCst) {
+                        win::release_lmb_if_down();
+                    }
                     std::process::exit(post_result(ui_port, drag_id, session, outcome).max(3));
                 }
             }
@@ -259,7 +264,13 @@ pub fn run_drag_source_process(ui_port: u16, drag_id: u64, session: u64) -> i32 
                 // Released before the drag could start: nothing to hold.
                 "released"
             } else {
-                win::run_drag(st.paths, status.clone(), ticks.clone(), born)
+                win::run_drag(
+                    st.paths,
+                    status.clone(),
+                    ticks.clone(),
+                    injected.clone(),
+                    born,
+                )
             }
         }
     };
@@ -602,7 +613,7 @@ mod win {
                     mouseData: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::super::keymap_display::TETHERLY_WIN_INJECTED_MAGIC,
                 },
             },
         };
@@ -613,6 +624,12 @@ mod win {
 
     fn lmb_down() -> bool {
         (unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000) != 0
+    }
+
+    pub(super) fn release_lmb_if_down() {
+        if lmb_down() {
+            mouse(MOUSEEVENTF_LEFTUP);
+        }
     }
 
     /// This thread's synchronous view of the left button: what
@@ -659,13 +676,14 @@ mod win {
         paths: Vec<String>,
         status: Arc<Mutex<Status>>,
         ticks: Arc<Ticks>,
+        injected: Arc<std::sync::atomic::AtomicBool>,
         born: std::time::Instant,
     ) -> &'static str {
         if unsafe { OleInitialize(None) }.is_err() {
             tracing::warn!("drag source: OleInitialize refused");
             return "failed";
         }
-        let outcome = run_inner(paths, status, ticks, born);
+        let outcome = run_inner(paths, status, ticks, injected, born);
         unsafe { OleUninitialize() };
         outcome
     }
@@ -674,6 +692,7 @@ mod win {
         paths: Vec<String>,
         status: Arc<Mutex<Status>>,
         ticks: Arc<Ticks>,
+        injected: Arc<std::sync::atomic::AtomicBool>,
         born: std::time::Instant,
     ) -> &'static str {
         let class = wide("TetherlyDragSource");
@@ -743,7 +762,6 @@ mod win {
         .into();
         unsafe { SetTimer(hwnd, 1, TICK_MS, None) };
         let started = std::time::Instant::now();
-        let mut injected = false;
         let mut attempt = 0u32;
         let outcome = loop {
             attempt += 1;
@@ -753,7 +771,7 @@ mod win {
             // Let the window reach the hit-test tree before the press.
             pump_until_pressed(std::time::Duration::from_millis(30));
             if !lmb_down() {
-                injected = true;
+                injected.store(true, Ordering::SeqCst);
                 mouse(MOUSEEVENTF_LEFTDOWN);
                 pump_until_pressed(std::time::Duration::from_millis(300));
             }
@@ -761,7 +779,7 @@ mod win {
             let forced = !thread_lmb_down() && force_thread_lmb_down();
             tracing::info!(
                 attempt,
-                injected,
+                injected = injected.load(Ordering::SeqCst),
                 pressed,
                 forced,
                 global_down = lmb_down(),
@@ -798,10 +816,9 @@ mod win {
             PRESSED.with(|p| p.set(false));
             pump_until_pressed(std::time::Duration::from_millis(100));
         };
-        // The press this helper injected must not outlive the drag when the
-        // controller already released (its button-up may have raced ahead).
-        let released = status.lock().expect("status").released;
-        if injected && lmb_down() && (released || outcome != "esc") {
+        // The press this helper injected must not outlive the drag (including
+        // on Esc cancel or when the controller's button-up raced ahead).
+        if injected.load(Ordering::SeqCst) && lmb_down() {
             mouse(MOUSEEVENTF_LEFTUP);
         }
         unsafe {

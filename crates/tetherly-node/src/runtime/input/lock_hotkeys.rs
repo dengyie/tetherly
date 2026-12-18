@@ -25,25 +25,110 @@ pub struct InputLockSnapshot {
 }
 
 impl Node {
+    /// Resolve `input_manual_lock_state`, atomically clearing an expired timed
+    /// manual lock and emitting `input_seat_changed` + trace + toast once on the
+    /// winning CAS caller.
+    fn resolve_manual_lock_state(&self, now: u64) -> u64 {
+        let state = self.shared.input_manual_lock_state.load(Ordering::Acquire);
+        if state != 0 && state != u64::MAX && now >= state {
+            if self
+                .shared
+                .input_manual_lock_state
+                .compare_exchange(state, 0, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                let channel_open = self.input_channel_open_sync();
+                let seat = self.input_seat_str().to_string();
+                let peer = self
+                    .shared
+                    .input_peer
+                    .lock()
+                    .expect("input_peer")
+                    .as_ref()
+                    .map(|p| p.to_string());
+                self.emit(UiEvent::input_seat_changed(seat, channel_open, peer));
+                self.trace_input("lock_expired", "timed manual lock expired");
+                if self.notify_config().banners_enabled {
+                    crate::platform::show_system_toast("Tetherly", "定时锁定已到期，已恢复跨屏");
+                }
+                return 0;
+            }
+            return self.shared.input_manual_lock_state.load(Ordering::Acquire);
+        }
+        state
+    }
+
+    /// Best-effort `InputTunnelReleaseFrame` over the control plane to tell a
+    /// controlling peer that this Target now blocks inbound input.
+    pub(super) fn notify_controller_inbound_blocked(&self, peer_id: &DeviceId) {
+        let now_ms = self.shared.clock.unix_ms();
+        let session_id = {
+            let guard = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            guard
+                .as_ref()
+                .filter(|s| {
+                    s.role == tetherly_core::InputTunnelRole::Target
+                        && s.peer_id == peer_id.as_str()
+                })
+                .map(|s| s.session_id.clone())
+        };
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let rel_frame = tetherly_core::InputTunnelReleaseFrame {
+            session_id,
+            exit_edge: None,
+            return_x: None,
+            return_y: None,
+            reason: "target locked to local screen".to_string(),
+            timestamp_ms: now_ms,
+        };
+        if let Ok(inner) = rel_frame.to_frame() {
+            let rt = tokio::runtime::Handle::try_current()
+                .ok()
+                .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+            if let Some(handle) = rt {
+                let node = self.clone_handle();
+                let peer = peer_id.clone();
+                handle.spawn(async move {
+                    let _ = node.send_to(&peer, inner).await;
+                });
+            }
+        }
+    }
+
+    pub(super) fn notify_and_release_target_inbound_blocked(&self) {
+        let target_peer = {
+            let guard = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            guard
+                .as_ref()
+                .filter(|s| s.role == tetherly_core::InputTunnelRole::Target)
+                .and_then(|s| DeviceId::parse(&s.peer_id).ok())
+        };
+        if let Some(peer_id) = target_peer {
+            self.notify_controller_inbound_blocked(&peer_id);
+            self.release_input_tunnel_local("inbound blocked");
+        }
+    }
+
     /// Read the active local input lock snapshot, clearing any expired timed manual lock.
     pub fn input_lock_snapshot(&self) -> InputLockSnapshot {
         let now = self.shared.clock.unix_ms();
-        let mut manual = self.shared.input_manual_locked.load(Ordering::Acquire);
-        let mut expires = self.shared.input_lock_expires_ms.load(Ordering::Acquire);
-        if manual && expires > 0 && now >= expires {
-            if self
-                .shared
-                .input_manual_locked
-                .compare_exchange(true, false, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                self.shared
-                    .input_lock_expires_ms
-                    .store(0, Ordering::Release);
-            }
-            manual = false;
-            expires = 0;
-        }
+        let state = self.resolve_manual_lock_state(now);
+        let manual = state != 0;
+        let expires = if state != 0 && state != u64::MAX {
+            state
+        } else {
+            0
+        };
         let fullscreen = self.shared.input_fullscreen_locked.load(Ordering::Acquire);
         let locked = manual || fullscreen;
         let lock_mode = if self.shared.input_lock_mode_both.load(Ordering::Acquire) {
@@ -121,6 +206,7 @@ impl Node {
         show_toast: bool,
     ) -> Result<InputLockStatus, CoreError> {
         let now = self.shared.clock.unix_ms();
+        let was_inbound_blocked = self.is_input_inbound_blocked();
 
         if let Some(new_mode) = mode {
             let mut policy = self.input_policy();
@@ -139,21 +225,20 @@ impl Node {
             }
         }
 
-        let expires_ms = if locked {
+        let next_state = if locked {
             match duration_secs.filter(|&d| d > 0) {
-                Some(secs) => now.saturating_add(secs.min(86_400).saturating_mul(1000)),
-                None => 0,
+                Some(secs) => now
+                    .saturating_add(secs.min(86_400).saturating_mul(1000))
+                    .clamp(1, u64::MAX - 1),
+                None => u64::MAX,
             }
         } else {
             0
         };
 
         self.shared
-            .input_lock_expires_ms
-            .store(expires_ms, Ordering::Release);
-        self.shared
-            .input_manual_locked
-            .store(locked, Ordering::Release);
+            .input_manual_lock_state
+            .store(next_state, Ordering::Release);
         if !locked {
             // Also clear an active fullscreen latch if the operator explicitly unlocked,
             // preventing confusing re-locks on the same transition.
@@ -163,8 +248,12 @@ impl Node {
         }
 
         if locked && self.input_engine_seat() == CursorSeat::Remote {
-            let (cx, cy) = self.rescue_seat_to_local(false);
-            crate::platform::warp_mouse_position(cx, cy);
+            let _ = self.rescue_seat_to_local(false);
+        } else if !was_inbound_blocked
+            && self.is_input_inbound_blocked()
+            && self.active_tunnel_role() == Some(tetherly_core::InputTunnelRole::Target)
+        {
+            self.notify_and_release_target_inbound_blocked();
         } else {
             let channel_open = self.input_channel_open_sync();
             let seat = self.input_seat_str().to_string();
@@ -212,37 +301,10 @@ impl Node {
         let now = self.shared.clock.unix_ms();
 
         // 1. Timed manual lock expiration.
-        let manual = self.shared.input_manual_locked.load(Ordering::Acquire);
-        let expires = self.shared.input_lock_expires_ms.load(Ordering::Acquire);
-        if manual
-            && expires > 0
-            && now >= expires
-            && self
-                .shared
-                .input_manual_locked
-                .compare_exchange(true, false, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.shared
-                .input_lock_expires_ms
-                .store(0, Ordering::Release);
-            let channel_open = self.input_channel_open_sync();
-            let seat = self.input_seat_str().to_string();
-            let peer = self
-                .shared
-                .input_peer
-                .lock()
-                .expect("input_peer")
-                .as_ref()
-                .map(|p| p.to_string());
-            self.emit(UiEvent::input_seat_changed(seat, channel_open, peer));
-            self.trace_input("lock_expired", "timed manual lock expired");
-            if self.notify_config().banners_enabled {
-                crate::platform::show_system_toast("Tetherly", "定时锁定已到期，已恢复跨屏");
-            }
-        }
+        let manual_state = self.resolve_manual_lock_state(now);
 
         // 2. Fullscreen foreground window auto-lock.
+        let was_inbound_blocked = self.is_input_inbound_blocked();
         let auto_fs = self
             .shared
             .input_policy
@@ -260,8 +322,12 @@ impl Node {
             .swap(next_fs, Ordering::SeqCst);
         if prev_fs != next_fs {
             if next_fs && self.input_engine_seat() == CursorSeat::Remote {
-                let (cx, cy) = self.rescue_seat_to_local(false);
-                crate::platform::warp_mouse_position(cx, cy);
+                let _ = self.rescue_seat_to_local(false);
+            } else if !was_inbound_blocked
+                && self.is_input_inbound_blocked()
+                && self.active_tunnel_role() == Some(tetherly_core::InputTunnelRole::Target)
+            {
+                self.notify_and_release_target_inbound_blocked();
             } else {
                 let channel_open = self.input_channel_open_sync();
                 let seat = self.input_seat_str().to_string();
@@ -282,9 +348,7 @@ impl Node {
                     "foreground fullscreen exited"
                 },
             );
-            if self.notify_config().banners_enabled
-                && !self.shared.input_manual_locked.load(Ordering::Acquire)
-            {
+            if self.notify_config().banners_enabled && manual_state == 0 {
                 let last_toast = self.shared.last_fullscreen_toast_ms.load(Ordering::Acquire);
                 if now.saturating_sub(last_toast) >= 5_000 {
                     self.shared
@@ -587,8 +651,7 @@ impl Node {
         }
         let target_id = self.resolve_peer(peer_spec)?;
         if &target_id == self.shared.identity.device_id() {
-            let (cx, cy) = self.rescue_seat_to_local(false);
-            crate::platform::warp_mouse_position(cx, cy);
+            let _ = self.rescue_seat_to_local(false);
             return Ok(InputJumpReport {
                 ok: true,
                 action: "returned_local".to_string(),
@@ -609,8 +672,7 @@ impl Node {
         if self.input_engine_seat() == CursorSeat::Remote
             && current_peer.as_ref() == Some(&target_id)
         {
-            let (cx, cy) = self.rescue_seat_to_local(false);
-            crate::platform::warp_mouse_position(cx, cy);
+            let _ = self.rescue_seat_to_local(false);
             if self.notify_config().banners_enabled {
                 crate::platform::show_system_toast("Tetherly", "已切回本机控制");
             }
@@ -667,10 +729,11 @@ impl Node {
                 .map(|n| tetherly_core::ScreenEdge::from(n.peer_edge))
                 .unwrap_or(tetherly_core::ScreenEdge::Left)
         };
-        let (w, h) = crate::platform::screen_size();
+        let (_, _, vw, vh) = crate::platform::cached_virtual_desktop_bounds();
+        let (pw, ph) = crate::platform::cached_screen_size();
         let enter_events = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
-            engine.resize(w.max(1), h.max(1));
+            engine.resize(vw.max(1), vh.max(1));
             engine.enter_remote_center_roaming(
                 entry_edge,
                 remote_screen,
@@ -682,13 +745,18 @@ impl Node {
         };
         *self.shared.input_peer.lock().expect("input_peer") = Some(target_id.clone());
         *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
+        *self.shared.input_wheel_rem.lock().expect("input_wheel_rem") = (0.0, 0.0);
         self.shared
             .roaming_own_crossing
             .store(true, Ordering::SeqCst);
 
-        let (cx, cy) = (w.max(1) / 2, h.max(1) / 2);
+        let (cx, cy) = (pw.max(1) / 2, ph.max(1) / 2);
         self.enter_remote_seat_capture(cx, cy, Self::CURSOR_HIDE_AROUND_WARPS);
-        let _ = self.send_input_events(enter_events, "jump_to_peer");
+        if let Err(e) = self.send_input_events(enter_events, "jump_to_peer") {
+            tracing::warn!(peer = %target_str, %e, "jump_to_peer: failed to send enter events");
+            self.rescue_seat_to_local(false);
+            return Err(e);
+        }
         self.emit(UiEvent::input_seat_changed(
             "remote",
             self.input_channel_open_sync(),
@@ -720,8 +788,7 @@ impl Node {
         let peers = self.eligible_jump_peers();
         if peers.is_empty() {
             if self.input_engine_seat() == CursorSeat::Remote {
-                let (cx, cy) = self.rescue_seat_to_local(false);
-                crate::platform::warp_mouse_position(cx, cy);
+                let _ = self.rescue_seat_to_local(false);
                 return Ok(InputJumpReport {
                     ok: true,
                     action: "returned_local".to_string(),
@@ -743,8 +810,7 @@ impl Node {
                     if pos + 1 < peers.len() {
                         return self.jump_to_peer(&peers[pos + 1].0.to_string()).await;
                     }
-                    let (cx, cy) = self.rescue_seat_to_local(false);
-                    crate::platform::warp_mouse_position(cx, cy);
+                    let _ = self.rescue_seat_to_local(false);
                     if self.notify_config().banners_enabled {
                         crate::platform::show_system_toast("Tetherly", "已切回本机控制");
                     }
