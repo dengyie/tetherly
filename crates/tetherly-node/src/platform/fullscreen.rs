@@ -4,7 +4,7 @@
 
 /// Shared pure geometry predicate: returns true if a window rect covers the entire
 /// monitor within a 2 px tolerance (excluding zero-sized rects).
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn rect_covers_monitor(win: [i32; 4], mon: [i32; 4]) -> bool {
     let [win_left, win_top, win_right, win_bottom] = win;
     let [mon_left, mon_top, mon_right, mon_bottom] = mon;
@@ -191,11 +191,6 @@ fn macos_is_foreground_fullscreen() -> bool {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
-        fn CGGetActiveDisplayList(
-            max_displays: u32,
-            active_displays: *mut u32,
-            display_count: *mut u32,
-        ) -> i32;
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
         fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> u8;
     }
@@ -231,19 +226,7 @@ fn macos_is_foreground_fullscreen() -> bool {
         return false;
     }
 
-    let mut count: u32 = 0;
-    let mut display_ids: Vec<u32> = Vec::new();
-    let err = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
-    if err == 0 && count > 0 {
-        display_ids.resize(count as usize, 0);
-        let mut actual: u32 = 0;
-        let err2 = unsafe { CGGetActiveDisplayList(count, display_ids.as_mut_ptr(), &mut actual) };
-        if err2 == 0 && actual > 0 {
-            display_ids.truncate(actual as usize);
-        } else {
-            display_ids.clear();
-        }
-    }
+    let mut display_ids = super::keymap_display::active_display_ids();
     if display_ids.is_empty() {
         display_ids.push(CGMainDisplayID());
     }

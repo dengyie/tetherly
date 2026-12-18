@@ -431,7 +431,7 @@ pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+pub(super) fn active_display_ids() -> Vec<objc2_core_graphics::CGDirectDisplayID> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C-unwind" {
         fn CGGetActiveDisplayList(
@@ -453,6 +453,12 @@ pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
             ids.clear();
         }
     }
+    ids
+}
+
+#[cfg(target_os = "macos")]
+pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    let ids = active_display_ids();
     let main_id = objc2_core_graphics::CGMainDisplayID();
     if ids.is_empty() {
         let b = objc2_core_graphics::CGDisplayBounds(main_id);
