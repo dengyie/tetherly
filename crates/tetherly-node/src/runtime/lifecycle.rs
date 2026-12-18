@@ -320,6 +320,10 @@ impl Node {
             in_flight_inbound: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             test_chunk_idle_ms: AtomicU64::new(crate::runtime::files::TEST_CHUNK_IDLE_INERT_MS),
+            #[cfg(test)]
+            test_inbound_accept_timeout_ms: AtomicU64::new(
+                crate::runtime::files::INBOUND_ACCEPT_ARRIVAL_TIMEOUT.as_millis() as u64,
+            ),
             deduplicated: Mutex::new(HashMap::new()),
             transfer_cancels: Mutex::new(HashMap::new()),
             transfer_stats: Mutex::new(TransferStats::default()),

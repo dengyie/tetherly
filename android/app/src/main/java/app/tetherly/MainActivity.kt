@@ -566,7 +566,7 @@ private fun TetherlyMainScreen(
                 if (NativeBridge.rdState() != 0) {
                     withContext(Dispatchers.IO) { NativeBridge.rdStop() }
                 }
-                withContext(Dispatchers.IO) { session.stop() }
+                withContext(Dispatchers.IO) { ForegroundKeep.stop(context.applicationContext) }
                 activeAttachedHostId = null
                 connState = session.state()
                 activeAddr = ""
@@ -1239,6 +1239,14 @@ private fun TetherlyMainScreen(
             activeAddr = poll.addr
             routeKind = poll.route
             deviceId = poll.deviceId
+            if (ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = isForeground,
+                    connState = poll.state,
+                    serviceState = ForegroundKeep.state,
+                )
+            ) {
+                ForegroundKeep.start(context.applicationContext)
+            }
             if (poll.state == 2 && prefs.pin.isNotEmpty()) {
                 prefs.pin = ""
             }

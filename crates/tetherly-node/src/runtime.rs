@@ -596,6 +596,9 @@ struct Shared {
     /// Test-only per-node chunk idle cap (replaces global `TEST_CHUNK_IDLE_MS`).
     #[cfg(test)]
     pub(crate) test_chunk_idle_ms: AtomicU64,
+    /// Test-only cap waiting for an accepted inbound transfer's authenticated first frame.
+    #[cfg(test)]
+    pub(crate) test_inbound_accept_timeout_ms: AtomicU64,
     /// v0.3.1: inbound transfer ids satisfied from a local copy → when.
     deduplicated: Mutex<HashMap<String, u64>>,
     transfer_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,

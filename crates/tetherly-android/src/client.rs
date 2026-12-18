@@ -2890,16 +2890,22 @@ impl Worker {
             )
             .await;
             drop(permit);
-            if let Err(e) = send_res {
-                warn!(transfer = %tid, %e, "outbound mobile file send failed");
-                finish_transfer_error_or_cancelled(
-                    &file_transfers,
-                    &tid,
-                    &out.cancel_flag,
-                    &e.to_string(),
-                );
-                return;
-            }
+            let mut data_stream = match send_res {
+                Ok(stream) => stream,
+                Err(e) => {
+                    warn!(transfer = %tid, %e, "outbound mobile file send failed");
+                    finish_transfer_error_or_cancelled(
+                        &file_transfers,
+                        &tid,
+                        &out.cancel_flag,
+                        &e.to_string(),
+                    );
+                    return;
+                }
+            };
+            // Keep `data_stream` alive until control-plane `FileDone` / cancel / stop:
+            // `adbd` reverse converts early write-side shutdown or socket close into `A_CLSE`,
+            // which can race ahead of flushed payload chunks and surface as `early eof`.
             wait_outbound_file_done(
                 &file_transfers,
                 &tid,
@@ -2913,6 +2919,8 @@ impl Worker {
                 OUTBOUND_FILE_DONE_TIMEOUT,
             )
             .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), data_stream.shutdown()).await;
+            drop(data_stream);
         });
         Ok(())
     }
@@ -3285,7 +3293,7 @@ async fn upload_outbound_file(
     control_epoch: Arc<AtomicU64>,
     drop_notify: Arc<tokio::sync::Notify>,
     expected_epoch: u64,
-) -> Result<(), NetError> {
+) -> Result<RelayStream, NetError> {
     if offer.cancel_flag.load(Ordering::Acquire) {
         return Err(NetError::File("transfer cancelled".into()));
     }
@@ -3375,13 +3383,14 @@ async fn upload_outbound_file(
         Ok::<(), NetError>(())
     };
 
-    tokio::select! {
+    let send_res = tokio::select! {
         biased;
         _ = wait_cancel(&offer.cancel_flag, &offer.cancel_notify) => Err(NetError::File("transfer cancelled".into())),
         _ = wait_stop(&stop, &stop_notify) => Err(NetError::File("detached".into())),
         _ = wait_session_drop(&control_epoch, expected_epoch, &drop_notify) => Err(NetError::File("session disconnected".into())),
         res = send_fut => res,
-    }
+    };
+    send_res.map(|()| stream)
 }
 
 fn spawn_file_listener(
@@ -5187,5 +5196,128 @@ mod tests {
             DEFAULT_MEDIA_VOLUME_PCT
         );
         assert!(worker.active_remote_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_outbound_file_keeps_stream_open_until_file_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-android-upload-eof-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("payload.bin");
+        let payload = vec![0x5Au8; 1024];
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let (worker, _handle, _rx) =
+            make_test_worker_and_handle(&dir, tokio::runtime::Handle::current());
+        let tid = "tr_upload_hold_eof";
+        let (cf, cn) = register_outbound_file_transfer(
+            &worker.file_transfers,
+            tid,
+            "payload.bin",
+            payload.len() as u64,
+        );
+        let mut hasher = IncrementalSha256::new();
+        hasher.update(&payload);
+        let digest = hasher.finalize_bytes();
+        let token = file_token(&[7u8; 32], tid.as_bytes());
+        let out = PendingOutboundFile {
+            path: src_path,
+            size: payload.len() as u64,
+            digest_bytes: digest,
+            sha256_trailer: false,
+            created_at: Instant::now(),
+            cancel_flag: cf.clone(),
+            cancel_notify: cn.clone(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_fut = listener.accept();
+        let upload_fut = upload_outbound_file(
+            ActiveRoute::Direct(addr),
+            addr.port(),
+            tid.to_string(),
+            out,
+            token,
+            0,
+            worker.file_transfers.clone(),
+            worker.stop.clone(),
+            worker.stop_notify.clone(),
+            worker.control_epoch.clone(),
+            worker.session_drop_notify.clone(),
+            0,
+        );
+        let ((mut srv, _), mut data_stream) =
+            tokio::try_join!(async { accept_fut.await.map_err(NetError::Io) }, upload_fut)
+                .expect("upload_outbound_file should succeed and return open stream");
+
+        let (hdr_id, total, start) = read_header_with_timeout(&mut srv, FILE_HEADER_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(hdr_id, tid);
+        assert_eq!(total, payload.len() as u64);
+        assert_eq!(start, 0);
+        let mut out_bytes = Vec::new();
+        let rx_digest = tetherly_net::filechan::recv_chunks_after_header(
+            &mut srv,
+            &token,
+            tid,
+            total,
+            start,
+            FILE_MAX,
+            &mut out_bytes,
+            |_chunk, _off| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_bytes, payload);
+        assert_eq!(rx_digest, digest);
+
+        // Stream must stay open (NOT EOF) while awaiting control-plane FileDone.
+        let mut eof_probe = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), srv.read(&mut eof_probe))
+                .await
+                .is_err(),
+            "outbound data stream must remain open until FileDone arrives"
+        );
+
+        let ft_bg = worker.file_transfers.clone();
+        let cf_bg = cf.clone();
+        let cn_bg = cn.clone();
+        let stop_bg = worker.stop.clone();
+        let stop_n_bg = worker.stop_notify.clone();
+        let ep_bg = worker.control_epoch.clone();
+        let drop_bg = worker.session_drop_notify.clone();
+        let waiter = tokio::spawn(async move {
+            wait_outbound_file_done(
+                &ft_bg,
+                tid,
+                &cf_bg,
+                &cn_bg,
+                &stop_bg,
+                &stop_n_bg,
+                &ep_bg,
+                0,
+                &drop_bg,
+                Duration::from_secs(5),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), data_stream.shutdown()).await;
+            drop(data_stream);
+        });
+
+        worker.handle_outbound_file_done(tid);
+        waiter.await.unwrap();
+        let eof_after = tokio::time::timeout(Duration::from_millis(200), srv.read(&mut eof_probe))
+            .await
+            .expect("stream should close after FileDone")
+            .unwrap();
+        assert_eq!(eof_after, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

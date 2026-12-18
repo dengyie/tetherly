@@ -105,6 +105,20 @@ internal object ForegroundNotificationPolicy {
     fun shouldPostAlertNotification(mainForeground: Boolean): Boolean = !mainForeground
 }
 
+/** Ensures background notifications & alerts stay alive once paired/connected without requiring NotifyListener. */
+internal object ForegroundKeepAutoStartPolicy {
+    fun shouldStartFromActivity(
+        isUiForeground: Boolean,
+        connState: Int,
+        serviceState: ForegroundKeepState,
+    ): Boolean {
+        if (!isUiForeground) return false
+        if (connState != 2) return false
+        return serviceState != ForegroundKeepState.STARTING &&
+            serviceState != ForegroundKeepState.RUNNING
+    }
+}
+
 /**
  * Pure-Kotlin active resumed-Activity tracker feeding [ForegroundKeep.setUiVisibility].
  *
