@@ -27,6 +27,9 @@ pub(super) const TEST_CHUNK_IDLE_INERT_MS: u64 = 31_536_000_000;
 /// How long a dedupe-satisfied transfer id still answers an older sender's
 /// header-only data channel quietly.
 const DEDUPED_TTL_MS: u64 = 10 * 60 * 1000;
+/// Maximum wait for an accepted inbound transfer's authenticated first frame before failing cleanly.
+pub(crate) const INBOUND_ACCEPT_ARRIVAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 /// Maximum lifetime for an unaccepted outbound offer in `pending_out` (10 minutes).
 const PENDING_OUT_TTL_MS: u64 = 600 * 1000;
 /// Maximum number of concurrent unaccepted outbound offers in `pending_out`.
@@ -674,6 +677,13 @@ impl Node {
         if start > total || (start < total && start % tetherly_net::filechan::CHUNK as u64 != 0) {
             return Err(tetherly_net::NetError::Handshake);
         }
+        if self.transfer_by_id(&transfer_id).is_some_and(|t| {
+            t.phase == TransferPhase::Failed || t.phase == TransferPhase::Completed
+        }) {
+            return Err(tetherly_net::NetError::File(
+                "transfer already finished".into(),
+            ));
+        }
         if self
             .shared
             .in_flight_inbound
@@ -1194,6 +1204,88 @@ impl Node {
         }
     }
 
+    fn spawn_inbound_accept_watchdog(
+        &self,
+        transfer_id: String,
+        source: DeviceId,
+        resume_from: u64,
+        accept_seq: u64,
+    ) {
+        #[cfg(test)]
+        let arrival_timeout = std::time::Duration::from_millis(
+            self.shared
+                .test_inbound_accept_timeout_ms
+                .load(Ordering::Relaxed),
+        );
+        #[cfg(not(test))]
+        let arrival_timeout = INBOUND_ACCEPT_ARRIVAL_TIMEOUT;
+
+        let node = self.clone_handle();
+        let mut stop = self.shared.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = super::wait_for_shutdown(&mut stop) => return,
+                _ = tokio::time::sleep(arrival_timeout) => {}
+            }
+            if *stop.borrow() {
+                return;
+            }
+            let should_fail = {
+                let in_flight = node
+                    .shared
+                    .in_flight_inbound
+                    .lock()
+                    .expect("in_flight_inbound");
+                if in_flight.contains(&transfer_id) {
+                    false
+                } else {
+                    let mut seqs = node
+                        .shared
+                        .inbound_accept_seqs
+                        .lock()
+                        .expect("inbound_accept_seqs");
+                    if seqs.get(&transfer_id) != Some(&accept_seq) {
+                        false
+                    } else {
+                        let transfers = node.shared.active_transfers.lock().expect("transfers");
+                        let unstarted = transfers.get(&transfer_id).is_some_and(|t| {
+                            t.direction == TransferDirection::Inbound
+                                && t.phase == TransferPhase::Transferring
+                                && t.transferred == resume_from
+                        });
+                        drop(transfers);
+                        let still_accepted = if unstarted {
+                            let hubs = node.shared.hubs.lock().expect("hubs");
+                            hubs.files.get(&transfer_id).is_some_and(|t| {
+                                t.status == tetherly_core::TransferStatus::Accepted
+                            })
+                        } else {
+                            false
+                        };
+                        seqs.remove(&transfer_id);
+                        still_accepted
+                    }
+                }
+            };
+            if !should_fail {
+                return;
+            }
+            warn!(
+                transfer = %transfer_id,
+                peer = %source,
+                "accepted inbound transfer received no data channel before timeout"
+            );
+            // Keep `hubs.files` as Accepted (not Rejected) so a subsequent
+            // content-addressed re-offer/resume can reopen it via FileHub::offer_resumable.
+            node.set_transfer_phase(
+                &transfer_id,
+                TransferPhase::Failed,
+                Some("inbound file data timeout".into()),
+            );
+            node.send_terminal_file_reject(&source, &transfer_id).await;
+        });
+    }
+
     /// Completion of a verified receive installed at `path`: done frame,
     /// phase, settle (MOTW + reveal / native drag) and the banner.
     async fn finish_received(
@@ -1246,11 +1338,10 @@ impl Node {
         if let Some(report) = self.accept_file_from_local_copy(transfer_id).await? {
             return Ok(report);
         }
+        let now = self.shared.clock.unix_ms();
         let (decision, source, name, total, resume_from) = {
             let mut hubs = self.shared.hubs.lock().expect("hubs");
-            let decision = hubs
-                .files
-                .accept(transfer_id, self.shared.clock.unix_ms())?;
+            let decision = hubs.files.accept(transfer_id, now)?;
             let t = hubs
                 .files
                 .get(transfer_id)
@@ -1266,7 +1357,6 @@ impl Node {
                 t.resume_from.unwrap_or(0),
             )
         };
-        let now = self.shared.clock.unix_ms();
         {
             let mut transfers = self.shared.active_transfers.lock().expect("transfers");
             transfers.insert(
@@ -1293,12 +1383,34 @@ impl Node {
                 },
             );
         }
+        let accept_seq = self
+            .shared
+            .next_inbound_accept_seq
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        {
+            self.shared
+                .inbound_accept_seqs
+                .lock()
+                .expect("inbound_accept_seqs")
+                .insert(transfer_id.to_string(), accept_seq);
+        }
         // Token is derived from the live session handshake hash. If the
         // control queue is full or the peer disappeared, undo both state
         // mutations so the offer remains retryable and no phantom active
         // transfer survives.
         let frame = decision.accept_frame()?;
         if let Err(e) = self.send_to(&source, frame).await {
+            {
+                let mut seqs = self
+                    .shared
+                    .inbound_accept_seqs
+                    .lock()
+                    .expect("inbound_accept_seqs");
+                if seqs.get(transfer_id) == Some(&accept_seq) {
+                    seqs.remove(transfer_id);
+                }
+            }
             {
                 let mut hubs = self.shared.hubs.lock().expect("hubs");
                 let _ = hubs.files.rollback_accept(transfer_id);
@@ -1310,6 +1422,12 @@ impl Node {
                 .remove(transfer_id);
             return Err(e);
         }
+        self.spawn_inbound_accept_watchdog(
+            transfer_id.to_string(),
+            source.clone(),
+            resume_from,
+            accept_seq,
+        );
         Ok(FileDecisionReport {
             ok: true,
             accepted: true,
@@ -3444,6 +3562,11 @@ impl Node {
                 .lock()
                 .expect("cancels")
                 .remove(transfer_id);
+            self.shared
+                .inbound_accept_seqs
+                .lock()
+                .expect("inbound_accept_seqs")
+                .remove(transfer_id);
         }
 
         if let Some((peer_str, filename, size, speed)) = outbox_info {
@@ -3615,6 +3738,11 @@ impl Node {
         }
         if !is_outbound {
             self.clear_resume(transfer_id);
+            self.shared
+                .inbound_accept_seqs
+                .lock()
+                .expect("inbound_accept_seqs")
+                .remove(transfer_id);
             let part = super::dedupe::inbox_dir(&self.shared.cfg.data_dir)
                 .join(format!(".{transfer_id}.part"));
             let _ = std::fs::remove_file(part);
@@ -5527,5 +5655,350 @@ mod file_hardening_tests {
         rx.shutdown();
         let _ = std::fs::remove_dir_all(tx_dir);
         let _ = std::fs::remove_dir_all(rx_dir);
+    }
+
+    fn watchdog_live(peer: &DeviceId) -> crate::runtime::LivePeer {
+        crate::runtime::LivePeer {
+            device_id: peer.clone(),
+            name: "watchdog-peer".into(),
+            platform: "android".into(),
+            addr: "127.0.0.1:1".parse().unwrap(),
+            handshake_hash: [9u8; 32],
+            file_port: None,
+            input_port: None,
+            screen_port: None,
+            caps: Vec::new(),
+            path: tetherly_core::PathKind::Lan,
+            rtt_ms: None,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepted_inbound_offer_without_data_channel_fails_on_watchdog_timeout() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("accept-watchdog-to");
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(80, Ordering::Relaxed);
+        let peer = DeviceId::from_id_pk(&[97u8; 32]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(4);
+        node.register_session(watchdog_live(&peer), tx).await;
+
+        let tid = "tr_accept_watchdog_timeout".to_string();
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(
+                    peer.clone(),
+                    FileOffer {
+                        transfer_id: tid.clone(),
+                        files: vec![tetherly_core::FileMeta {
+                            name: "stalled.bin".into(),
+                            size: 128,
+                            sha256: tetherly_core::hex_sha256(b"never-sent"),
+                            bundle: None,
+                            sha256_trailer: false,
+                        }],
+                    },
+                    node.shared.clock.unix_ms(),
+                    None,
+                )
+                .unwrap();
+        }
+        let report = node.user_accept_file_reported(&tid).await.unwrap();
+        assert_eq!(report.action, "accepted");
+        let accept_frame = rx.recv().await.unwrap();
+        assert_eq!(accept_frame.ty, tetherly_core::frame::TYPE_FILE_ACCEPT);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while node
+            .transfer_by_id(&tid)
+            .is_none_or(|t| t.phase != TransferPhase::Failed)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let failed = node.transfer_by_id(&tid).unwrap();
+        assert_eq!(failed.phase, TransferPhase::Failed);
+        assert_eq!(failed.error.as_deref(), Some("inbound file data timeout"));
+        let rej_frame = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("watchdog reject frame timeout")
+            .expect("watchdog reject frame");
+        assert_eq!(rej_frame.ty, tetherly_core::frame::TYPE_FILE_REJECT);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepted_inbound_offer_completed_before_watchdog_stays_completed() {
+        let tid = "tr_accept_watchdog_ok";
+        let payload = b"completed-before-watchdog".to_vec();
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("accept-watchdog-ok");
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(150, Ordering::Relaxed);
+        let peer = DeviceId::from_id_pk(&[98u8; 32]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(4);
+        node.register_session(watchdog_live(&peer), tx).await;
+        let token = tetherly_crypto::file_token(&[9u8; 32], tid.as_bytes());
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(
+                    peer.clone(),
+                    FileOffer {
+                        transfer_id: tid.into(),
+                        files: vec![tetherly_core::FileMeta {
+                            name: "fast.bin".into(),
+                            size: payload.len() as u64,
+                            sha256: tetherly_core::hex_sha256(&payload),
+                            bundle: None,
+                            sha256_trailer: false,
+                        }],
+                    },
+                    node.shared.clock.unix_ms(),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let report = node.user_accept_file_reported(tid).await.unwrap();
+        assert_eq!(report.action, "accepted");
+        let _ = rx.recv().await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, peer_addr) = listener.accept().await.unwrap();
+        write_tfl2_header(&mut client, tid, payload.len() as u64, 0).await;
+        let ct = seal_chunk(&token, tid, 0, &payload);
+        write_len_prefixed(&mut client, &ct).await.unwrap();
+        client.flush().await.unwrap();
+        node.accept_file(server, peer_addr).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert_eq!(
+            node.transfer_by_id(tid).unwrap().phase,
+            TransferPhase::Completed
+        );
+        let done_frame = rx.try_recv().expect("expected TYPE_FILE_DONE");
+        assert_eq!(done_frame.ty, tetherly_core::frame::TYPE_FILE_DONE);
+        assert!(
+            rx.try_recv().is_err(),
+            "completed transfer must not emit spurious TYPE_FILE_REJECT after watchdog deadline"
+        );
+
+        drop(client);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timed_out_inbound_offer_can_be_reoffered_and_late_stream_rejected() {
+        let tid = "tr_accept_reoffer_after_to";
+        let payload = b"reoffered-payload-bytes".to_vec();
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("accept-reoffer-after-to");
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(70, Ordering::Relaxed);
+        let peer = DeviceId::from_id_pk(&[99u8; 32]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(8);
+        node.register_session(watchdog_live(&peer), tx).await;
+        let token = tetherly_crypto::file_token(&[9u8; 32], tid.as_bytes());
+        let offer = FileOffer {
+            transfer_id: tid.into(),
+            files: vec![tetherly_core::FileMeta {
+                name: "retry.bin".into(),
+                size: payload.len() as u64,
+                sha256: tetherly_core::hex_sha256(&payload),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(
+                    peer.clone(),
+                    offer.clone(),
+                    node.shared.clock.unix_ms(),
+                    None,
+                )
+                .unwrap();
+        }
+        node.user_accept_file_reported(tid).await.unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_ACCEPT
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while node
+            .transfer_by_id(tid)
+            .is_none_or(|t| t.phase != TransferPhase::Failed)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            node.transfer_by_id(tid).unwrap().error.as_deref(),
+            Some("inbound file data timeout")
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .ty,
+            tetherly_core::frame::TYPE_FILE_REJECT
+        );
+
+        // A late data channel arriving before a new offer is rejected cleanly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut late_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (late_srv, late_peer_addr) = listener.accept().await.unwrap();
+        write_tfl2_header(&mut late_client, tid, payload.len() as u64, 0).await;
+        let ct = seal_chunk(&token, tid, 0, &payload);
+        write_len_prefixed(&mut late_client, &ct).await.unwrap();
+        late_client.flush().await.unwrap();
+        let late_err = node
+            .accept_file(late_srv, late_peer_addr)
+            .await
+            .unwrap_err();
+        assert!(late_err.to_string().contains("already finished"));
+        assert!(!dir.join("inbox/retry.bin").exists());
+        drop(late_client);
+
+        // Re-offering the same content-addressed transfer_id must reopen cleanly and finish.
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(500, Ordering::Relaxed);
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(peer, offer, node.shared.clock.unix_ms(), None)
+                .unwrap();
+        }
+        let report2 = node.user_accept_file_reported(tid).await.unwrap();
+        assert_eq!(report2.action, "accepted");
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_ACCEPT
+        );
+
+        let mut retry_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (retry_srv, retry_peer_addr) = listener.accept().await.unwrap();
+        write_tfl2_header(&mut retry_client, tid, payload.len() as u64, 0).await;
+        write_len_prefixed(&mut retry_client, &ct).await.unwrap();
+        retry_client.flush().await.unwrap();
+        node.accept_file(retry_srv, retry_peer_addr).await.unwrap();
+        assert_eq!(
+            node.transfer_by_id(tid).unwrap().phase,
+            TransferPhase::Completed
+        );
+        assert_eq!(std::fs::read(dir.join("inbox/retry.bin")).unwrap(), payload);
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_DONE
+        );
+
+        drop(retry_client);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_watchdog_from_previous_attempt_does_not_abort_reaccepted_attempt() {
+        let tid = "tr_accept_watchdog_gen";
+        let payload = b"second-attempt-wins".to_vec();
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("accept-watchdog-gen");
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(120, Ordering::Relaxed);
+        let peer = DeviceId::from_id_pk(&[100u8; 32]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(8);
+        node.register_session(watchdog_live(&peer), tx).await;
+        let token = tetherly_crypto::file_token(&[9u8; 32], tid.as_bytes());
+        let offer = FileOffer {
+            transfer_id: tid.into(),
+            files: vec![tetherly_core::FileMeta {
+                name: "gen.bin".into(),
+                size: payload.len() as u64,
+                sha256: tetherly_core::hex_sha256(&payload),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(
+                    peer.clone(),
+                    offer.clone(),
+                    node.shared.clock.unix_ms(),
+                    None,
+                )
+                .unwrap();
+        }
+        node.user_accept_file_reported(tid).await.unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_ACCEPT
+        );
+
+        // Attempt 1 fails quickly; Attempt 2 re-offers and accepts before Attempt 1's 120ms timer expires.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        node.set_transfer_phase(tid, TransferPhase::Failed, Some("attempt 1 aborted".into()));
+        node.shared
+            .test_inbound_accept_timeout_ms
+            .store(500, Ordering::Relaxed);
+        {
+            let mut hubs = node.shared.hubs.lock().unwrap();
+            hubs.files
+                .offer_resumable(peer, offer, node.shared.clock.unix_ms(), None)
+                .unwrap();
+        }
+        node.user_accept_file_reported(tid).await.unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_ACCEPT
+        );
+
+        // Sleep past Attempt 1's 120ms deadline -> Attempt 2 must remain active without TYPE_FILE_REJECT.
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        assert_eq!(
+            node.transfer_by_id(tid).unwrap().phase,
+            TransferPhase::Transferring
+        );
+        assert!(rx.try_recv().is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, peer_addr) = listener.accept().await.unwrap();
+        write_tfl2_header(&mut client, tid, payload.len() as u64, 0).await;
+        let ct = seal_chunk(&token, tid, 0, &payload);
+        write_len_prefixed(&mut client, &ct).await.unwrap();
+        client.flush().await.unwrap();
+        node.accept_file(server, peer_addr).await.unwrap();
+        assert_eq!(
+            node.transfer_by_id(tid).unwrap().phase,
+            TransferPhase::Completed
+        );
+        assert_eq!(
+            rx.recv().await.unwrap().ty,
+            tetherly_core::frame::TYPE_FILE_DONE
+        );
+
+        drop(client);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

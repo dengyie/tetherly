@@ -119,4 +119,81 @@ class ForegroundKeepStateMachineTest {
         assertTrue(ForegroundNotificationPolicy.shouldPollAlertsInService(policy.isMainForeground))
         assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(policy.isMainForeground))
     }
+
+    @Test
+    fun autoStartPolicyStartsOnlyInForegroundWhenConnectedAndServiceInactive() {
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = false,
+                connState = 2,
+                serviceState = ForegroundKeepState.STOPPED,
+            ),
+        )
+        for (state in listOf(0, 1, 3)) {
+            assertFalse(
+                ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = true,
+                    connState = state,
+                    serviceState = ForegroundKeepState.STOPPED,
+                ),
+            )
+        }
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.STARTING,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.RUNNING,
+            ),
+        )
+        for (inactive in listOf(
+            ForegroundKeepState.STOPPED,
+            ForegroundKeepState.TIMED_OUT,
+        )) {
+            assertTrue(
+                ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = true,
+                    connState = 2,
+                    serviceState = inactive,
+                ),
+            )
+        }
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.RESTART_PENDING,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.STOPPED,
+                hostActionBusy = true,
+            ),
+        )
+        assertTrue(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = true,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = false,
+            ),
+        )
+    }
 }
