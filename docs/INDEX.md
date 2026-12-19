@@ -19,6 +19,8 @@
 | [`superpowers/specs/2026-12-12-large-module-ownership-audit.md`](superpowers/specs/2026-12-12-large-module-ownership-audit.md) | `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 三大模块的 ownership、锁规则、测试边界评估与 `RdPrefs` 单一垂直切片证据 | 阶段 6 维护性审计结论（`screen_stream.rs` / `store.rs` 保留现状；`RemoteDesktop.svelte` 完成 `prefs.ts` 垂直切片） |
 | [`superpowers/plans/2026-12-11-relay-tls-transport.md`](superpowers/plans/2026-12-11-relay-tls-transport.md) | relay TLS 1.3 双监听、session stream 兼容、证书校验、Android/桌面互通与回滚门禁的逐步实现计划 | P1 relay 实现子计划；session I/O、endpoint parser、server listener/shared bridge、`relay_*` API、Desktop/Android transport wiring 与四通道 Noise 本地回归已完成；staging、实机验收和发布门禁仍未完成 |
 | [`adr/141-relay-transport-and-token-evolution.md`](adr/141-relay-transport-and-token-evolution.md) | relay 传输机密性、TLS 双端口迁移、token 演进和兼容/回滚验收矩阵 | 当前 P1 协议决策；TLS transport 与四通道 Noise 本地回归已完成，staging、实机互通和公网部署仍受门禁约束 |
+| [`adr/142-embedded-easytier-no-tun-ffi.md`](adr/142-embedded-easytier-no-tun-ffi.md) | 移动端内置 EasyTier `no-tun` 用户态模式决策（独立动态 FFI、LGPL-3 合规、回环安全门禁与四级路由） | **提议设计（未实施）**；获批并完成 M0 门禁前，[ADR-006](adr/006-easytier.md) 外部侧车仍是默认契约 |
+| [`superpowers/specs/2026-12-19-embedded-easytier-no-tun-design.md`](superpowers/specs/2026-12-19-embedded-easytier-no-tun-design.md) | 移动端内置 EasyTier `no-tun` 开发设计文档（Mermaid 架构、TOML 模板、`tetherly-net::socks5`、`ActiveRoute` 改造点、C-ABI `56→58`、iOS/Android 设计与 M0–M4 验收矩阵） | **提议设计（未实施）**；不修改现行默认构建、`Cargo.toml` 或 `deny.toml` |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
 
