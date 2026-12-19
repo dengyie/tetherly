@@ -27,6 +27,13 @@
 
 证据等级必须保持分开：本地单测/fixture 证明实现路径，跨平台 CI 证明构建与测试矩阵，staging 证明迁移与回滚，实体设备证明权限和真实链路，Release digest 与 health/smoke 证明部署产物。任一层缺失，都只能报告到该层为止。
 
+## 规划设计：移动端内置 EasyTier `no-tun` 用户态模式（提议 · 未实施）
+
+- **状态与默认契约**：该方案当前为**提议设计（未实施）**；`Cargo.toml`、`deny.toml`（禁用 `easytier` / `easytier-core` / `easytier-ffi`）及默认构建均保持不变，外部 EasyTier 侧车仍是现行默认模式（[ADR-006](adr/006-easytier.md)）。
+- **核心架构约束**：仅在移动端（iOS / Android）以**独立动态库**（iOS 动态 `EasyTierFFI.xcframework` / Android `libeasytier_ffi.so`）集成 `easytier-ffi` 以满足 LGPL-3 重链接要求，**Rust `tetherly-android` 对 `easytier-ffi` 保持零编译期/链接期依赖**；不新增 `NEPacketTunnelProvider` 或 `VpnService`，不用于 iOS 跨网无线调试或装包。
+- **P0 安全门禁与路由边界**：强制 `no_tun = true`、`listeners = []`、仅绑定 `127.0.0.1:<ephemeral>`；优先采用带 CSPRNG 128-bit 凭据的 RFC 1929 认证 SOCKS5（模式 A），否则强制回退为仅映射已配对桌面 `45717..=45720` 的限定 `[[port_forward]]`（模式 B）。`network_secret` 仅存 Keychain / Keystore 且 TOML 仅内存组装。
+- **详细入口**：决策见 [`adr/142-embedded-easytier-no-tun-ffi.md`](adr/142-embedded-easytier-no-tun-ffi.md)，完整架构、`socks5.rs`、`ActiveRoute` 改造点、C-ABI/JNI（`56→58`）、iOS/Android 模块设计与 M0–M4 验收矩阵见 [`superpowers/specs/2026-12-19-embedded-easytier-no-tun-design.md`](superpowers/specs/2026-12-19-embedded-easytier-no-tun-design.md)。
+
 
 ## 当前工具链契约
 
