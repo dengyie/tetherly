@@ -1265,3 +1265,114 @@ public struct NetworkPathTransitionPolicy: Equatable, Sendable {
         return true
     }
 }
+
+// MARK: - Video Display Lifecycle Gate
+
+/// Pure-Swift background/foreground lifecycle gate for `VideoDisplayView`.
+/// Prevents hardware H.264 `AVSampleBufferDisplayLayer` enqueues while the app
+/// is inactive/backgrounded under `UIBackgroundModes: audio` and ensures a single
+/// flush + IDR recovery pass on foreground resume.
+public struct VideoDisplayLifecycleGate: Equatable, Sendable {
+    public private(set) var isRunning: Bool = false
+    public private(set) var isPausedForBackground: Bool = false
+    public private(set) var needsRecoveryOnResume: Bool = false
+
+    public init() {}
+
+    public var canEnqueueVideo: Bool {
+        isRunning && !isPausedForBackground
+    }
+
+    public mutating func start(initiallyBackgrounded: Bool = false) {
+        isRunning = true
+        isPausedForBackground = initiallyBackgrounded
+        needsRecoveryOnResume = initiallyBackgrounded
+    }
+
+    public mutating func stop() {
+        isRunning = false
+        isPausedForBackground = false
+        needsRecoveryOnResume = false
+    }
+
+    /// Marks the display paused due to `willResignActive` / `didEnterBackground`.
+    /// Returns `true` on the first active -> paused transition so the caller flushes once.
+    @discardableResult
+    public mutating func pauseForBackground() -> Bool {
+        guard isRunning else { return false }
+        let wasActive = !isPausedForBackground
+        isPausedForBackground = true
+        needsRecoveryOnResume = true
+        return wasActive
+    }
+
+    /// Resumes playback on `didBecomeActive`.
+    /// Returns `true` exactly once when returning from a paused background state so the caller
+    /// flushes the renderer, sets `awaitingIDR`, and requests a single IDR keyframe.
+    @discardableResult
+    public mutating func resumeFromBackground() -> Bool {
+        guard isRunning else { return false }
+        isPausedForBackground = false
+        guard needsRecoveryOnResume else { return false }
+        needsRecoveryOnResume = false
+        return true
+    }
+}
+
+// MARK: - Broadcast Socket Reconnect Policy
+
+/// Pure-Swift reconnect grace-window & timeout policy matching `SampleHandler`.
+/// Ensures `firstConnectFailureNs` is only cleared after a connection survives past
+/// `stableGraceNs` (2s) so rapid 350ms disconnect loops hit `unreachableTimeoutNs` (6s).
+public struct BroadcastReconnectPolicy: Equatable, Sendable {
+    public static let defaultStableGraceNs: UInt64 = 2_000_000_000
+    public static let defaultUnreachableTimeoutNs: UInt64 = 6_000_000_000
+
+    public let stableGraceNs: UInt64
+    public let unreachableTimeoutNs: UInt64
+
+    public private(set) var firstFailureNs: UInt64 = 0
+    public private(set) var connectedAtNs: UInt64 = 0
+
+    public init(
+        stableGraceNs: UInt64 = defaultStableGraceNs,
+        unreachableTimeoutNs: UInt64 = defaultUnreachableTimeoutNs
+    ) {
+        self.stableGraceNs = stableGraceNs
+        self.unreachableTimeoutNs = unreachableTimeoutNs
+    }
+
+    public mutating func reset() {
+        firstFailureNs = 0
+        connectedAtNs = 0
+    }
+
+    /// Records a newly established Unix socket connection without immediately clearing `firstFailureNs`.
+    public mutating func onConnected(nowNs: UInt64) {
+        connectedAtNs = nowNs
+    }
+
+    /// Clears `firstFailureNs` once the active socket has remained alive past `stableGraceNs`.
+    @discardableResult
+    public mutating func markStableIfEligible(nowNs: UInt64) -> Bool {
+        guard connectedAtNs > 0,
+              nowNs >= connectedAtNs,
+              (nowNs - connectedAtNs) >= stableGraceNs else {
+            return false
+        }
+        let hadFailure = firstFailureNs != 0
+        firstFailureNs = 0
+        return hadFailure
+    }
+
+    /// Records a connection/write/EOF failure. Returns `true` when the failure window has reached
+    /// `unreachableTimeoutNs` and the broadcast must abort with an error.
+    public mutating func recordFailureAndShouldAbort(nowNs: UInt64) -> Bool {
+        _ = markStableIfEligible(nowNs: nowNs)
+        connectedAtNs = 0
+        if firstFailureNs == 0 {
+            firstFailureNs = nowNs
+        }
+        return nowNs >= firstFailureNs && (nowNs - firstFailureNs) >= unreachableTimeoutNs
+    }
+}

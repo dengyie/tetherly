@@ -7,6 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.6.19"
+    CURRENT_PROJECT_VERSION: "6019"
     TETHERLY_APP_BUNDLE_ID: app.tetherly.ios
     TETHERLY_APP_GROUP_ID: group.app.tetherly.shared
     DEVELOPMENT_TEAM: ""

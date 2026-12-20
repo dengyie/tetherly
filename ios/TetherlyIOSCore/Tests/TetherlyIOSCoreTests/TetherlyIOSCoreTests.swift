@@ -2419,4 +2419,76 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertTrue(policy.stop())
         XCTAssertFalse(policy.stop())
     }
+
+    // MARK: - VideoDisplayLifecycleGate & BroadcastReconnectPolicy
+
+    func testVideoDisplayLifecycleGatePausesBackgroundAndResumesOnce() {
+        var gate = VideoDisplayLifecycleGate()
+        XCTAssertFalse(gate.canEnqueueVideo)
+        XCTAssertFalse(gate.pauseForBackground())
+        XCTAssertFalse(gate.resumeFromBackground())
+
+        gate.start()
+        XCTAssertTrue(gate.canEnqueueVideo)
+        // Becoming active while never paused does not trigger redundant flush/IDR.
+        XCTAssertFalse(gate.resumeFromBackground())
+
+        // willResignActive pauses and asks caller to flush once; subsequent didEnterBackground is idempotent.
+        XCTAssertTrue(gate.pauseForBackground())
+        XCTAssertFalse(gate.canEnqueueVideo)
+        XCTAssertFalse(gate.pauseForBackground())
+        XCTAssertFalse(gate.canEnqueueVideo)
+
+        // Returning to foreground resumes and requests a single flush + IDR.
+        XCTAssertTrue(gate.resumeFromBackground())
+        XCTAssertTrue(gate.canEnqueueVideo)
+        XCTAssertFalse(gate.resumeFromBackground())
+
+        // Stopping clears pause/recovery state.
+        XCTAssertTrue(gate.pauseForBackground())
+        gate.stop()
+        XCTAssertFalse(gate.canEnqueueVideo)
+        XCTAssertFalse(gate.resumeFromBackground())
+    }
+
+    func testBroadcastReconnectPolicyAbortsRapidDisconnectLoopAndResetsAfterGraceWindow() {
+        var policy = BroadcastReconnectPolicy(
+            stableGraceNs: 2_000_000_000,
+            unreachableTimeoutNs: 6_000_000_000
+        )
+
+        // Rapid 350ms connect -> immediate EOF disconnect loop must NOT reset firstFailureNs
+        // and must abort once 6s elapses from the first failure.
+        var nowNs: UInt64 = 10_000_000_000
+        var abortedAtNs: UInt64?
+        for _ in 0..<25 {
+            policy.onConnected(nowNs: nowNs)
+            nowNs += 50_000_000 // dies 50ms after connect (< 2s grace)
+            if policy.recordFailureAndShouldAbort(nowNs: nowNs) {
+                abortedAtNs = nowNs
+                break
+            }
+            nowNs += 350_000_000
+        }
+        XCTAssertNotNil(abortedAtNs)
+        XCTAssertGreaterThanOrEqual(abortedAtNs! - 10_050_000_000, 6_000_000_000)
+
+        // Healthy connection surviving >= 2s clears firstFailureNs so a later disconnect gets a full 6s window.
+        policy.reset()
+        policy.onConnected(nowNs: 1_000_000_000)
+        XCTAssertFalse(policy.recordFailureAndShouldAbort(nowNs: 1_100_000_000)) // first failure at 1.1s
+        policy.onConnected(nowNs: 1_500_000_000)
+        // Still under 2s grace at 3.0s -> not yet cleared.
+        XCTAssertFalse(policy.markStableIfEligible(nowNs: 3_000_000_000))
+        XCTAssertEqual(policy.firstFailureNs, 1_100_000_000)
+        // Past 2s grace at 3.5s -> cleared.
+        XCTAssertTrue(policy.markStableIfEligible(nowNs: 3_500_000_000))
+        XCTAssertEqual(policy.firstFailureNs, 0)
+
+        // Disconnecting at 10.0s starts a fresh window instead of immediately aborting.
+        XCTAssertFalse(policy.recordFailureAndShouldAbort(nowNs: 10_000_000_000))
+        XCTAssertEqual(policy.firstFailureNs, 10_000_000_000)
+        XCTAssertFalse(policy.recordFailureAndShouldAbort(nowNs: 15_999_999_999))
+        XCTAssertTrue(policy.recordFailureAndShouldAbort(nowNs: 16_000_000_000))
+    }
 }
