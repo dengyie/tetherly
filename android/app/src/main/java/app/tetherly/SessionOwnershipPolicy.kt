@@ -20,12 +20,15 @@ internal object SessionOwnershipPolicy {
         /** User/app-initiated stop via ForegroundKeep.stop. */
         EXPLICIT_STOP,
 
-        /** Android 15 dataSync timeout; RestartCoordinator immediately re-dials. */
+        /** Android 15 dataSync 6h timeout; keep native session alive until OS reclaim or foreground resume. */
         FGS_TIMEOUT,
     }
 
     fun teardownOnEvent(event: Event): Boolean = when (event) {
-        Event.EXPLICIT_STOP, Event.FGS_TIMEOUT -> true
-        Event.LISTENER_DISCONNECTED, Event.LISTENER_DESTROYED, Event.SERVICE_DESTROYED -> false
+        Event.EXPLICIT_STOP -> true
+        Event.LISTENER_DISCONNECTED,
+        Event.LISTENER_DESTROYED,
+        Event.SERVICE_DESTROYED,
+        Event.FGS_TIMEOUT -> false
     }
 }

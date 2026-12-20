@@ -51,6 +51,12 @@ internal fun resolveLeaveCloseCoordinates(
 ): Pair<Float, Float> =
     if (touchActive) dragLastX to dragLastY else cursorX to cursorY
 
+internal fun shouldDeferWheelGesture(
+    gestureInFlight: Boolean,
+    hasLiveDragStroke: Boolean,
+    hasQueuedGestures: Boolean,
+): Boolean = gestureInFlight || hasLiveDragStroke || hasQueuedGestures
+
 internal data class TextEditPlan(
     val newText: String,
     val newSelectionStart: Int,
@@ -695,7 +701,7 @@ class TetherlyInputService : AccessibilityService() {
 
     private fun handleWheel(dx: Int, dy: Int, screenW: Int, screenH: Int) {
         if (dx == 0 && dy == 0) return
-        if (gestureInFlight || gestureQueue.isNotEmpty()) {
+        if (shouldDeferWheelGesture(gestureInFlight, liveDragStroke != null, gestureQueue.isNotEmpty())) {
             val cap = ReverseGesturePlanner.WHEEL_MAX_DETENTS
             pendingWheelDx = (pendingWheelDx + dx).coerceIn(-cap, cap)
             pendingWheelDy = (pendingWheelDy + dy).coerceIn(-cap, cap)
@@ -749,16 +755,15 @@ class TetherlyInputService : AccessibilityService() {
                 if (touchTracks.size >= GestureDescription.getMaxStrokeCount()) return
                 val livePointerId = touchLivePointerId
                 if (livePointerId != null || (touchTracks.isNotEmpty() && liveDragStroke != null)) {
-                    // Finish any active single-finger live drag cleanly before switching to multi-touch.
+                    // Finish any active single-finger live drag cleanly before switching to multi-touch,
+                    // and remove the finished live drag pointer from touchTracks so finger 1 is not
+                    // replayed as a spurious gesture on TOUCH_ACTION_UP.
                     val anchorX = dragLastX
                     val anchorY = dragLastY
                     touchLivePointerId = null
                     finishLiveDrag(anchorX, anchorY)
                     if (livePointerId != null) {
-                        touchTracks[livePointerId]?.let { liveTrack ->
-                            liveTrack.points.clear()
-                            liveTrack.points.add(PointPx(anchorX, anchorY))
-                        }
+                        touchTracks.remove(livePointerId)
                     }
                 }
                 val track = TouchTrack(
@@ -883,7 +888,7 @@ class TetherlyInputService : AccessibilityService() {
         val queued = gestureQueue.pollFirst()
         if (queued != null) {
             dispatchNextGesture(queued)
-        } else if (pendingWheelDx != 0 || pendingWheelDy != 0) {
+        } else if (liveDragStroke == null && (pendingWheelDx != 0 || pendingWheelDy != 0)) {
             val wdx = pendingWheelDx
             val wdy = pendingWheelDy
             pendingWheelDx = 0

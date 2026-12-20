@@ -26,7 +26,7 @@ class SessionOwnershipPolicyTest {
     }
 
     @Test
-    fun `fgs timeout tears down because restart is scheduled`() {
-        assertTrue(SessionOwnershipPolicy.teardownOnEvent(SessionOwnershipPolicy.Event.FGS_TIMEOUT))
+    fun `fgs timeout keeps native session alive until foreground resume or OS reclaim`() {
+        assertFalse(SessionOwnershipPolicy.teardownOnEvent(SessionOwnershipPolicy.Event.FGS_TIMEOUT))
     }
 }

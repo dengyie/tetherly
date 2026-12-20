@@ -201,3 +201,72 @@ internal class DecoderRecoveryBackoff(
         const val DEFAULT_MAX_BACKOFF_MS = 4_000L
     }
 }
+
+internal data class DecoderInputSizePlan(
+    val needsReconfigure: Boolean,
+    val nextRequiredMaxInputBytes: Int,
+)
+
+/**
+ * Pure-Kotlin input buffer sizing and `MediaCodec.configure` retry helpers for `VideoDecoder`.
+ *
+ * Ensures:
+ * - Decoders request a generous `KEY_MAX_INPUT_SIZE` (at least 2 MiB) so 4K / lossless IDRs fit.
+ * - Oversized packets trigger bounded growth and codec reconfiguration instead of dropping IDRs forever.
+ * - Retrying `MediaCodec.configure` after rejecting optional latency keys always resets the codec first.
+ */
+internal object DecoderInputBufferPolicy {
+    const val DEFAULT_MIN_MAX_INPUT_BYTES = 2 * 1024 * 1024
+    const val MAX_INPUT_BYTES_CEILING = 16 * 1024 * 1024
+    private const val MIN_HEADROOM_BYTES = 256 * 1024
+
+    fun effectiveMaxInputSize(requiredMaxInputBytes: Int): Int =
+        requiredMaxInputBytes
+            .coerceAtLeast(DEFAULT_MIN_MAX_INPUT_BYTES)
+            .coerceAtMost(MAX_INPUT_BYTES_CEILING)
+
+    fun planOversizedPacket(
+        payloadBytes: Int,
+        bufferRemainingBytes: Int,
+        currentRequiredMaxInputBytes: Int,
+    ): DecoderInputSizePlan {
+        val currentEffective = effectiveMaxInputSize(currentRequiredMaxInputBytes)
+        if (payloadBytes <= bufferRemainingBytes) {
+            return DecoderInputSizePlan(
+                needsReconfigure = false,
+                nextRequiredMaxInputBytes = currentEffective,
+            )
+        }
+        val headroom = maxOf(payloadBytes / 4, MIN_HEADROOM_BYTES)
+        val padded = (payloadBytes.toLong() + headroom.toLong())
+            .coerceAtMost(MAX_INPUT_BYTES_CEILING.toLong())
+            .toInt()
+        val grown = if (padded > currentEffective) {
+            padded
+        } else {
+            (currentEffective.toLong() * 2L)
+                .coerceAtMost(MAX_INPUT_BYTES_CEILING.toLong())
+                .toInt()
+        }
+        val nextSize = maxOf(currentEffective, grown).coerceAtMost(MAX_INPUT_BYTES_CEILING)
+        return DecoderInputSizePlan(
+            needsReconfigure = nextSize > currentEffective,
+            nextRequiredMaxInputBytes = nextSize,
+        )
+    }
+
+    fun configureWithResetFallback(
+        configurePrimary: () -> Unit,
+        resetCodec: () -> Unit,
+        configureFallback: () -> Unit,
+    ): Boolean {
+        return try {
+            configurePrimary()
+            false
+        } catch (_: Throwable) {
+            resetCodec()
+            configureFallback()
+            true
+        }
+    }
+}

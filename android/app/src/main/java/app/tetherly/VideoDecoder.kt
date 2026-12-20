@@ -33,6 +33,7 @@ class VideoDecoder(
     private var activeCodecName: String = ""
     private var configuredW: Int = 0
     private var configuredH: Int = 0
+    private var requiredMaxInputBytes: Int = DecoderInputBufferPolicy.DEFAULT_MIN_MAX_INPUT_BYTES
     private var waitingForKeyframe: Boolean = true
     private var released: Boolean = false
     private var forceSoftwareFallback: Boolean = false
@@ -122,19 +123,79 @@ class VideoDecoder(
                         } else {
                             val buf = mc.getInputBuffer(inIdx)
                             buf?.clear()
+                            val remaining = buf?.remaining() ?: 0
                             val failPlan = DecoderKeyframePolicy.planQueueFailure(
                                 dequeuedInputIndex = inIdx,
                                 inputBufferNull = buf == null,
                                 payloadBytes = packet.annexB.size,
-                                bufferRemainingBytes = buf?.remaining() ?: 0,
+                                bufferRemainingBytes = remaining,
                             )
                             if (failPlan != null) {
                                 mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                                waitingForKeyframe = failPlan.nextWaitingForKeyframe
-                                if (failPlan.shouldRequestKeyframe) {
-                                    shouldRequestKeyframe = true
+                                val sizePlan = if (buf != null && packet.annexB.size > remaining) {
+                                    DecoderInputBufferPolicy.planOversizedPacket(
+                                        payloadBytes = packet.annexB.size,
+                                        bufferRemainingBytes = remaining,
+                                        currentRequiredMaxInputBytes = requiredMaxInputBytes,
+                                    )
+                                } else {
+                                    null
                                 }
-                                frameDropped = true
+                                if (sizePlan != null && sizePlan.needsReconfigure) {
+                                    Log.w(
+                                        TAG,
+                                        "H.264 packet (${packet.annexB.size}B) exceeds input buffer (${remaining}B); " +
+                                            "reconfiguring decoder with KEY_MAX_INPUT_SIZE=${sizePlan.nextRequiredMaxInputBytes}",
+                                    )
+                                    requiredMaxInputBytes = sizePlan.nextRequiredMaxInputBytes
+                                    releaseCodecLocked()
+                                    if (isIdr) {
+                                        configureCodecLocked(targetW, targetH)
+                                        val resizedMc = codec
+                                        val retryIdx = resizedMc?.dequeueInputBuffer(INPUT_TIMEOUT_US) ?: -1
+                                        val retryBuf = if (retryIdx >= 0) resizedMc?.getInputBuffer(retryIdx) else null
+                                        retryBuf?.clear()
+                                        if (resizedMc != null &&
+                                            retryIdx >= 0 &&
+                                            retryBuf != null &&
+                                            packet.annexB.size <= retryBuf.remaining()
+                                        ) {
+                                            retryBuf.put(packet.annexB)
+                                            val ptsUs = frameIndex * FRAME_PTS_STEP_US
+                                            frameIndex += 1
+                                            resizedMc.queueInputBuffer(
+                                                retryIdx,
+                                                0,
+                                                packet.annexB.size,
+                                                ptsUs,
+                                                MediaCodec.BUFFER_FLAG_KEY_FRAME,
+                                            )
+                                            recoveryBackoff.reset()
+                                            waitingForKeyframe = false
+                                        } else {
+                                            if (resizedMc != null && retryIdx >= 0) {
+                                                resizedMc.queueInputBuffer(retryIdx, 0, 0, 0L, 0)
+                                            }
+                                            waitingForKeyframe = failPlan.nextWaitingForKeyframe
+                                            if (failPlan.shouldRequestKeyframe) {
+                                                shouldRequestKeyframe = true
+                                            }
+                                            frameDropped = true
+                                        }
+                                    } else {
+                                        waitingForKeyframe = failPlan.nextWaitingForKeyframe
+                                        if (failPlan.shouldRequestKeyframe) {
+                                            shouldRequestKeyframe = true
+                                        }
+                                        frameDropped = true
+                                    }
+                                } else {
+                                    waitingForKeyframe = failPlan.nextWaitingForKeyframe
+                                    if (failPlan.shouldRequestKeyframe) {
+                                        shouldRequestKeyframe = true
+                                    }
+                                    frameDropped = true
+                                }
                             } else {
                                 buf!!.put(packet.annexB)
                                 val ptsUs = frameIndex * FRAME_PTS_STEP_US
@@ -144,7 +205,9 @@ class VideoDecoder(
                                 recoveryBackoff.reset()
                             }
                         }
-                        resolutionToNotify = drainOutputLocked(mc)
+                        codec?.let { activeMc ->
+                            resolutionToNotify = drainOutputLocked(activeMc)
+                        }
                     }
                 } catch (t: Throwable) {
                     Log.w(TAG, "decoder feed/configure failed ($activeCodecName): ${t.message}")
@@ -272,13 +335,15 @@ class VideoDecoder(
     ) {
         try {
             val format = buildDecoderFormat(width, height, includeOptionalLatencyKeys = true)
-            try {
-                mc.configure(format, surface, null, 0)
-            } catch (_: Throwable) {
-                // Some SoC decoders reject aggressive operating-rate/low-latency hints.
-                val fallbackFormat = buildDecoderFormat(width, height, includeOptionalLatencyKeys = false)
-                mc.configure(fallbackFormat, surface, null, 0)
-            }
+            DecoderInputBufferPolicy.configureWithResetFallback(
+                configurePrimary = { mc.configure(format, surface, null, 0) },
+                resetCodec = { mc.reset() },
+                configureFallback = {
+                    // Some SoC decoders reject aggressive operating-rate/low-latency hints.
+                    val fallbackFormat = buildDecoderFormat(width, height, includeOptionalLatencyKeys = false)
+                    mc.configure(fallbackFormat, surface, null, 0)
+                },
+            )
             mc.start()
             codec = mc
             activeCodecName = codecName
@@ -300,6 +365,10 @@ class VideoDecoder(
         includeOptionalLatencyKeys: Boolean,
     ): MediaFormat {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(
+                MediaFormat.KEY_MAX_INPUT_SIZE,
+                DecoderInputBufferPolicy.effectiveMaxInputSize(requiredMaxInputBytes),
+            )
             if (includeOptionalLatencyKeys) {
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)

@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.DeadObjectException
 import android.os.Handler
 import android.os.HandlerThread
@@ -89,6 +90,7 @@ object ProEngineManager {
         }
     }
     private val coordinator = ProSessionCoordinator(ioScope = ioScope)
+    private val clientDeathToken: IBinder = Binder()
     private val pasteExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "TetherlyProPaste").apply { isDaemon = true }
     }
@@ -181,9 +183,26 @@ object ProEngineManager {
                 ioScope.launch {
                     try {
                         if (coordinator.currentService() === iface && coordinator.isReady()) {
+                            iface.registerClient(clientDeathToken)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "registerClient failed: ${t.message}")
+                    }
+                    try {
+                        if (coordinator.currentService() === iface && coordinator.isReady()) {
                             iface.grantProjectMedia(pkg)
                         }
                     } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                ioScope.launch {
+                    try {
+                        if (coordinator.currentService() === iface && coordinator.isReady()) {
+                            iface.registerClient(clientDeathToken)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "registerClient failed: ${t.message}")
                     }
                 }
             }
@@ -660,20 +679,33 @@ internal class ProSessionCoordinator(
         surface: Surface?,
         launchPackage: String = "",
     ): Int {
-        val (svc, id) = synchronized(this) {
-            val activeSvc = service ?: return Display.INVALID_DISPLAY
-            val createdId = activeSvc.createVirtualDisplay(name, width, height, dpi, surface)
+        val activeSvc = synchronized(this) { service } ?: return Display.INVALID_DISPLAY
+        val createdId = activeSvc.createVirtualDisplay(name, width, height, dpi, surface)
+        val stillOwner = synchronized(this) {
+            if (service === activeSvc) {
+                if (createdId > 0) {
+                    virtualDisplayId = createdId
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if (!stillOwner) {
             if (createdId > 0) {
-                virtualDisplayId = createdId
+                try {
+                    activeSvc.releaseVirtualDisplay()
+                } catch (_: Throwable) {
+                }
             }
-            activeSvc to createdId
+            return Display.INVALID_DISPLAY
         }
-        if (id > 0) {
+        if (createdId > 0) {
             ioScope.launch {
-                launchAppWithRetry(svc = svc, displayId = id, launchPackage = launchPackage)
+                launchAppWithRetry(svc = activeSvc, displayId = createdId, launchPackage = launchPackage)
             }
         }
-        return id
+        return createdId
     }
 
     fun launchAppOnActiveVirtualDisplay(
@@ -737,83 +769,104 @@ internal class ProSessionCoordinator(
         onScreenOffChanged: (Boolean) -> Unit,
         onBinderDead: (() -> Unit)? = null,
     ): Boolean {
-        var binderDied = false
-        val handled = synchronized(this) {
-            val svc = service ?: return false
-            val alive = try {
-                svc.asBinder().isBinderAlive
-            } catch (_: Throwable) {
-                false
-            }
-            if (!alive) {
-                clearBoundState()
-                binderDied = true
-                return@synchronized false
-            }
-            if (events.isEmpty()) return@synchronized true
-            val ok = dispatcher.dispatch(
-                ctx = ctx,
-                svc = svc,
-                events = events,
-                displayId = displayId,
-                screenWidth = screenWidth,
-                screenHeight = screenHeight,
-                onScreenOffChanged = onScreenOffChanged,
-            )
-            if (!ok) {
-                clearBoundState()
-                binderDied = true
-            }
-            ok
+        val svc = synchronized(this) { service } ?: return false
+        val alive = try {
+            svc.asBinder().isBinderAlive
+        } catch (_: Throwable) {
+            false
         }
-        // Strictly invoke outside ProSessionCoordinator's monitor to avoid AB-BA deadlock with ProEngineManager.
-        if (binderDied) {
-            onBinderDead?.invoke()
+        if (!alive) {
+            val cleared = clearBoundStateIfMatches(svc)
+            if (cleared) {
+                onBinderDead?.invoke()
+            }
+            return false
         }
-        return handled
+        if (events.isEmpty()) return true
+        val ok = dispatcher.dispatch(
+            ctx = ctx,
+            svc = svc,
+            events = events,
+            displayId = displayId,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            onScreenOffChanged = onScreenOffChanged,
+        )
+        if (!ok) {
+            val cleared = clearBoundStateIfMatches(svc)
+            // Strictly invoke outside ProSessionCoordinator's monitor to avoid AB-BA deadlock with ProEngineManager.
+            if (cleared) {
+                onBinderDead?.invoke()
+            }
+        }
+        return ok
     }
 
-    @Synchronized
     fun releaseHeldInputs(
         displayId: Int? = null,
         now: Long = SystemClock.uptimeMillis(),
     ): Boolean {
-        val svc = service ?: return false
-        val targetDisplayId = displayId
-            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
-            ?: virtualDisplayId.takeIf { it > 0 }
-            ?: 0
+        val (svc, targetDisplayId) = synchronized(this) {
+            val activeSvc = service ?: return false
+            val targetId = displayId
+                ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+                ?: virtualDisplayId.takeIf { it > 0 }
+                ?: 0
+            activeSvc to targetId
+        }
         return dispatcher.releaseHeldInputs(svc, targetDisplayId, now)
     }
 
-    @Synchronized
     fun releaseVirtualDisplay(now: Long = SystemClock.uptimeMillis()) {
-        val svc = service
-        val activeDisplayId = virtualDisplayId.takeIf { it > 0 }
-            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
-            ?: 0
+        val (svc, activeDisplayId) = synchronized(this) {
+            val activeSvc = service
+            val did = virtualDisplayId.takeIf { it > 0 }
+                ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+                ?: 0
+            virtualDisplayId = Display.INVALID_DISPLAY
+            activeSvc to did
+        }
         if (svc != null && activeDisplayId > 0) {
             dispatcher.releaseHeldInputs(svc, activeDisplayId, now)
         }
-        virtualDisplayId = Display.INVALID_DISPLAY
         try {
             svc?.releaseVirtualDisplay()
         } catch (_: Throwable) {
         }
     }
 
-    @Synchronized
     fun clearBoundState(now: Long = SystemClock.uptimeMillis()) {
-        val oldService = service
-        val activeDisplayId = virtualDisplayId.takeIf { it > 0 }
-            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
-            ?: 0
-        if (oldService != null) {
-            dispatcher.releaseHeldInputs(oldService, activeDisplayId, now)
+        val (oldService, activeDisplayId, heldSnapshot) = synchronized(this) {
+            val svc = service
+            val did = virtualDisplayId.takeIf { it > 0 }
+                ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+                ?: 0
+            service = null
+            virtualDisplayId = Display.INVALID_DISPLAY
+            val held = dispatcher.takeHeldInputsAndReset()
+            Triple(svc, did, held)
         }
-        service = null
-        virtualDisplayId = Display.INVALID_DISPLAY
-        dispatcher.reset()
+        if (oldService != null) {
+            dispatcher.sendReleaseSnapshot(oldService, activeDisplayId, heldSnapshot, now)
+        }
+    }
+
+    private fun clearBoundStateIfMatches(
+        expectedSvc: ITetherlyProService,
+        now: Long = SystemClock.uptimeMillis(),
+    ): Boolean {
+        val (oldService, activeDisplayId, heldSnapshot) = synchronized(this) {
+            if (service !== expectedSvc) return false
+            val did = virtualDisplayId.takeIf { it > 0 }
+                ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+                ?: 0
+            service = null
+            virtualDisplayId = Display.INVALID_DISPLAY
+            val held = dispatcher.takeHeldInputsAndReset()
+            Triple(expectedSvc, did, held)
+        }
+        dispatcher.sendReleaseSnapshot(oldService, activeDisplayId, heldSnapshot, now)
+        return true
     }
 }
 
@@ -825,6 +878,20 @@ internal class ProInputDispatcher(
         private const val TAG = "ProInputDispatcher"
     }
 
+    internal data class HeldInputsSnapshot(
+        val leftDown: Boolean,
+        val leftDownTimeMs: Long,
+        val cursorX: Float,
+        val cursorY: Float,
+        val heldKeys: Map<Int, Long>,
+        val activeTouches: Map<Int, Pair<Float, Float>>,
+        val touchDownTimeMs: Long?,
+    ) {
+        val isEmpty: Boolean
+            get() = !leftDown && heldKeys.isEmpty() && activeTouches.isEmpty()
+    }
+
+    private val stateLock = Any()
     private var cursorX: Float = 0f
     private var cursorY: Float = 0f
     private var leftDown: Boolean = false
@@ -835,23 +902,46 @@ internal class ProInputDispatcher(
     private val touchDownTimes = HashMap<Int, Long>()
     private val activeTouches = LinkedHashMap<Int, Pair<Float, Float>>()
 
-    @Synchronized
-    fun lastDisplayId(): Int = lastDisplayId
+    fun lastDisplayId(): Int = synchronized(stateLock) { lastDisplayId }
 
-    private fun hasHeldInputs(): Boolean =
+    private fun hasHeldInputsLocked(): Boolean =
         leftDown || keyDownTimes.isNotEmpty() || activeTouches.isNotEmpty()
 
-    @Synchronized
     fun reset() {
-        leftDown = false
-        activeMods = 0
-        lastDisplayId = 0
-        keyDownTimes.clear()
-        touchDownTimes.clear()
-        activeTouches.clear()
+        synchronized(stateLock) {
+            leftDown = false
+            activeMods = 0
+            lastDisplayId = 0
+            keyDownTimes.clear()
+            touchDownTimes.clear()
+            activeTouches.clear()
+        }
     }
 
-    @Synchronized
+    internal fun takeHeldInputsAndReset(): HeldInputsSnapshot = synchronized(stateLock) {
+        val snap = takeHeldInputsLocked()
+        lastDisplayId = 0
+        snap
+    }
+
+    private fun takeHeldInputsLocked(): HeldInputsSnapshot {
+        val snap = HeldInputsSnapshot(
+            leftDown = leftDown,
+            leftDownTimeMs = leftDownTimeMs,
+            cursorX = cursorX,
+            cursorY = cursorY,
+            heldKeys = keyDownTimes.toMap(),
+            activeTouches = LinkedHashMap(activeTouches),
+            touchDownTimeMs = touchDownTimes[0],
+        )
+        leftDown = false
+        activeMods = 0
+        keyDownTimes.clear()
+        activeTouches.clear()
+        touchDownTimes.clear()
+        return snap
+    }
+
     fun dispatch(
         ctx: Context?,
         svc: ITetherlyProService,
@@ -861,7 +951,9 @@ internal class ProInputDispatcher(
         screenHeight: Int,
         onScreenOffChanged: (Boolean) -> Unit,
     ): Boolean {
-        lastDisplayId = displayId
+        synchronized(stateLock) {
+            lastDisplayId = displayId
+        }
         val w = screenWidth.coerceAtLeast(1)
         val h = screenHeight.coerceAtLeast(1)
         val unicodeBatch = StringBuilder()
@@ -870,6 +962,7 @@ internal class ProInputDispatcher(
             if (unicodeBatch.isEmpty()) return
             val text = unicodeBatch.toString()
             unicodeBatch.setLength(0)
+            // Runs strictly outside stateLock so slow clipboard paste RPCs (up to 1.5s) never block Main teardown.
             injectUnicodeOrText(ctx, svc, displayId, text)
         }
 
@@ -888,7 +981,7 @@ internal class ProInputDispatcher(
             val now = SystemClock.uptimeMillis()
             try {
                 when (cmd) {
-                    is RemoteInputCmd.Move -> {
+                    is RemoteInputCmd.Move -> synchronized(stateLock) {
                         cursorX = ProInputKeyMapper.normalizedToPx(cmd.x, w)
                         cursorY = ProInputKeyMapper.normalizedToPx(cmd.y, h)
                         val action = if (leftDown) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
@@ -908,7 +1001,7 @@ internal class ProInputDispatcher(
                     }
                     is RemoteInputCmd.Button -> {
                         when (cmd.mask) {
-                            1 -> {
+                            1 -> synchronized(stateLock) {
                                 if (cmd.down && !leftDown) {
                                     svc.injectMotion(
                                         displayId,
@@ -943,6 +1036,7 @@ internal class ProInputDispatcher(
                             }
                             2, 4, 8, 16 -> {
                                 if (cmd.down) {
+                                    // Invoked outside stateLock because performDeviceAction can run shell commands (4s-12s).
                                     ReverseGesturePlanner.mouseButtonToDeviceAction(cmd.mask)?.let { action ->
                                         svc.performDeviceAction(displayId, action)
                                     }
@@ -951,11 +1045,12 @@ internal class ProInputDispatcher(
                         }
                     }
                     is RemoteInputCmd.Wheel -> {
+                        val (cx, cy) = synchronized(stateLock) { cursorX to cursorY }
                         val hScroll = (cmd.dx.toFloat() / 120f).coerceIn(-10f, 10f)
                         val vScroll = (cmd.dy.toFloat() / 120f).coerceIn(-10f, 10f)
-                        svc.injectScroll(displayId, cursorX, cursorY, hScroll, vScroll, now)
+                        svc.injectScroll(displayId, cx, cy, hScroll, vScroll, now)
                     }
-                    is RemoteInputCmd.Key -> {
+                    is RemoteInputCmd.Key -> synchronized(stateLock) {
                         activeMods = cmd.mods
                         val keyCode = ProInputKeyMapper.vkToKeyCode(cmd.code)
                         if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
@@ -996,21 +1091,28 @@ internal class ProInputDispatcher(
                             unicodeBatch.append(String(Character.toChars(cp)))
                         }
                     }
-                    is RemoteInputCmd.Touch -> {
-                        dispatchTouch(svc, cmd, displayId, w, h, now)
+                    is RemoteInputCmd.Touch -> synchronized(stateLock) {
+                        dispatchTouchLocked(svc, cmd, displayId, w, h, now)
                     }
                     is RemoteInputCmd.DeviceAction -> {
-                        if (hasHeldInputs()) {
-                            releaseHeldInputs(svc, displayId, now)
+                        val heldSnap = synchronized(stateLock) {
+                            if (hasHeldInputsLocked()) takeHeldInputsLocked() else null
                         }
+                        if (heldSnap != null && !heldSnap.isEmpty) {
+                            sendReleaseSnapshot(svc, displayId, heldSnap, now)
+                        }
+                        // Invoked strictly outside stateLock so slow shell commands (4s-12s) never block Main teardown.
                         val ok = svc.performDeviceAction(displayId, cmd.action)
                         if ((cmd.action == 6 || cmd.action == 10) && ok) {
                             onScreenOffChanged(svc.isScreenPowerOff)
                         }
                     }
                     RemoteInputCmd.Enter -> {
-                        if (hasHeldInputs()) {
-                            releaseHeldInputs(svc, displayId, now)
+                        val heldSnap = synchronized(stateLock) {
+                            if (hasHeldInputsLocked()) takeHeldInputsLocked() else null
+                        }
+                        if (heldSnap != null && !heldSnap.isEmpty) {
+                            sendReleaseSnapshot(svc, displayId, heldSnap, now)
                         }
                     }
                     RemoteInputCmd.Leave -> {
@@ -1058,22 +1160,30 @@ internal class ProInputDispatcher(
         return !alive
     }
 
-    @Synchronized
     internal fun releaseHeldInputs(svc: ITetherlyProService, displayId: Int, now: Long): Boolean {
+        val snap = synchronized(stateLock) { takeHeldInputsLocked() }
+        return sendReleaseSnapshot(svc, displayId, snap, now)
+    }
+
+    internal fun sendReleaseSnapshot(
+        svc: ITetherlyProService,
+        displayId: Int,
+        snap: HeldInputsSnapshot,
+        now: Long,
+    ): Boolean {
         var released = true
-        if (leftDown) {
-            leftDown = false
+        if (snap.leftDown) {
             released = try {
                 svc.injectMotion(
                     displayId,
                     MotionEvent.ACTION_CANCEL,
                     1,
                     intArrayOf(0),
-                    floatArrayOf(cursorX),
-                    floatArrayOf(cursorY),
+                    floatArrayOf(snap.cursorX),
+                    floatArrayOf(snap.cursorY),
                     InputDevice.SOURCE_MOUSE,
                     0,
-                    leftDownTimeMs,
+                    snap.leftDownTimeMs,
                     now,
                 )
             } catch (_: Throwable) {
@@ -1081,10 +1191,7 @@ internal class ProInputDispatcher(
             } && released
         }
 
-        val heldKeys = keyDownTimes.toMap()
-        keyDownTimes.clear()
-        activeMods = 0
-        for ((keyCode, downTimeMs) in heldKeys) {
+        for ((keyCode, downTimeMs) in snap.heldKeys) {
             val keyReleased = try {
                 svc.injectKey(
                     displayId,
@@ -1101,26 +1208,25 @@ internal class ProInputDispatcher(
             released = keyReleased && released
         }
 
-        if (activeTouches.isNotEmpty()) {
+        if (snap.activeTouches.isNotEmpty()) {
             val touchesReleased = try {
-                sendTouchSnapshot(
-                    svc,
-                    displayId,
-                    MotionEvent.ACTION_CANCEL,
-                    touchDownTimes[0] ?: now,
-                    now,
+                sendTouchMapSnapshot(
+                    svc = svc,
+                    displayId = displayId,
+                    touches = snap.activeTouches,
+                    action = MotionEvent.ACTION_CANCEL,
+                    downTime = snap.touchDownTimeMs ?: now,
+                    eventTime = now,
                 )
             } catch (_: Throwable) {
                 false
             }
             released = touchesReleased && released
         }
-        activeTouches.clear()
-        touchDownTimes.clear()
         return released
     }
 
-    private fun dispatchTouch(
+    private fun dispatchTouchLocked(
         svc: ITetherlyProService,
         cmd: RemoteInputCmd.Touch,
         displayId: Int,
@@ -1135,7 +1241,7 @@ internal class ProInputDispatcher(
                 if (activeTouches.containsKey(cmd.pointerId)) {
                     activeTouches[cmd.pointerId] = px to py
                     val downTime = touchDownTimes[0] ?: now
-                    sendTouchSnapshot(svc, displayId, MotionEvent.ACTION_MOVE, downTime, now)
+                    sendTouchMapSnapshot(svc, displayId, activeTouches, MotionEvent.ACTION_MOVE, downTime, now)
                     return
                 }
                 val isFirst = activeTouches.isEmpty()
@@ -1151,7 +1257,7 @@ internal class ProInputDispatcher(
                     MotionEvent.ACTION_POINTER_DOWN or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
                 }
                 try {
-                    sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                    sendTouchMapSnapshot(svc, displayId, activeTouches, motionAction, downTime, now)
                 } catch (t: Throwable) {
                     activeTouches.remove(cmd.pointerId)
                     if (isFirst && activeTouches.isEmpty()) {
@@ -1164,7 +1270,7 @@ internal class ProInputDispatcher(
                 if (activeTouches.containsKey(cmd.pointerId)) {
                     activeTouches[cmd.pointerId] = px to py
                     val downTime = touchDownTimes[0] ?: now
-                    sendTouchSnapshot(svc, displayId, MotionEvent.ACTION_MOVE, downTime, now)
+                    sendTouchMapSnapshot(svc, displayId, activeTouches, MotionEvent.ACTION_MOVE, downTime, now)
                 }
             }
             2, 3 -> {
@@ -1178,7 +1284,7 @@ internal class ProInputDispatcher(
                     else -> MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
                 }
                 try {
-                    sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                    sendTouchMapSnapshot(svc, displayId, activeTouches, motionAction, downTime, now)
                 } finally {
                     if (cmd.action == 3) {
                         activeTouches.clear()
@@ -1194,19 +1300,20 @@ internal class ProInputDispatcher(
         }
     }
 
-    private fun sendTouchSnapshot(
+    private fun sendTouchMapSnapshot(
         svc: ITetherlyProService,
         displayId: Int,
+        touches: Map<Int, Pair<Float, Float>>,
         action: Int,
         downTime: Long,
         eventTime: Long,
     ): Boolean {
-        val count = activeTouches.size.coerceAtLeast(1)
+        val count = touches.size.coerceAtLeast(1)
         val ids = IntArray(count)
         val xs = FloatArray(count)
         val ys = FloatArray(count)
         var i = 0
-        for ((pid, pt) in activeTouches) {
+        for ((pid, pt) in touches) {
             ids[i] = pid
             xs[i] = pt.first
             ys[i] = pt.second

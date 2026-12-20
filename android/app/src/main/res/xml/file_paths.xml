@@ -2,5 +2,4 @@
 <paths>
     <files-path name="tetherly_inbox" path="tetherly/inbox/"/>
     <files-path name="tetherly_updates" path="tetherly/updates/"/>
-    <files-path name="tetherly_files" path="tetherly/"/>
 </paths>

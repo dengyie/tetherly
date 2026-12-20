@@ -923,6 +923,116 @@ class ProInputDispatcherTest {
         assertFalse(ProEngineStatusPolicy.verifyPing(throwingSvc).ok)
     }
 
+    @Test
+    fun coordinatorTeardownDoesNotBlockDuringSlowDeviceActionOrClipboardPaste() {
+        val deviceActionEntered = CountDownLatch(1)
+        val allowDeviceActionFinish = CountDownLatch(1)
+        val callLog = mutableListOf<String>()
+        val service = createService(
+            motions = mutableListOf(),
+            keys = mutableListOf(),
+            callLog = callLog,
+            createdDisplayId = 11,
+            onDeviceAction = {
+                deviceActionEntered.countDown()
+                allowDeviceActionFinish.await(3, TimeUnit.SECONDS)
+            },
+        )
+        val coordinator = ProSessionCoordinator()
+        coordinator.onConnected(service)
+        assertEquals(11, coordinator.createVirtualDisplay("vd", 1080, 1920, 320, null, ""))
+
+        val dispatchDone = CountDownLatch(1)
+        val dispatchThread = Thread {
+            coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(RemoteInputCmd.DeviceAction(action = 4)), // slow shell cmd statusbar
+                displayId = 11,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            )
+            dispatchDone.countDown()
+        }
+        dispatchThread.start()
+        assertTrue("slow performDeviceAction did not start", deviceActionEntered.await(2, TimeUnit.SECONDS))
+
+        // Main-thread teardown (releaseVirtualDisplay / releaseHeldInputs) must return immediately without ANR!
+        val teardownDone = CountDownLatch(1)
+        val teardownThread = Thread {
+            coordinator.releaseHeldInputs(displayId = 11, now = 99L)
+            coordinator.releaseVirtualDisplay(now = 100L)
+            teardownDone.countDown()
+        }
+        teardownThread.start()
+        assertTrue(
+            "releaseVirtualDisplay() must not block on slow Binder shell RPC",
+            teardownDone.await(1, TimeUnit.SECONDS),
+        )
+        assertTrue("releaseVirtualDisplay RPC should have completed immediately", callLog.contains("releaseVirtualDisplay"))
+
+        allowDeviceActionFinish.countDown()
+        assertTrue(dispatchDone.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun proServiceHeldInputTrackerDrainsHeldMouseTouchesAndKeysForClientDeathCleanup() {
+        val tracker = ProServiceHeldInputTracker()
+        tracker.recordMotion(
+            displayId = 0,
+            action = MotionEvent.ACTION_DOWN,
+            pointerCount = 1,
+            pointerIds = intArrayOf(0),
+            xs = floatArrayOf(120f),
+            ys = floatArrayOf(240f),
+            source = InputDevice.SOURCE_MOUSE,
+            downTimeMs = 10L,
+        )
+        tracker.recordMotion(
+            displayId = 7,
+            action = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerCount = 2,
+            pointerIds = intArrayOf(0, 1),
+            xs = floatArrayOf(10f, 20f),
+            ys = floatArrayOf(30f, 40f),
+            source = InputDevice.SOURCE_TOUCHSCREEN,
+            downTimeMs = 20L,
+        )
+        // Lifting pointer 0 leaves pointer 1 still active.
+        tracker.recordMotion(
+            displayId = 7,
+            action = MotionEvent.ACTION_POINTER_UP or (0 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointerCount = 2,
+            pointerIds = intArrayOf(0, 1),
+            xs = floatArrayOf(10f, 20f),
+            ys = floatArrayOf(30f, 40f),
+            source = InputDevice.SOURCE_TOUCHSCREEN,
+            downTimeMs = 20L,
+        )
+        tracker.recordKey(displayId = 7, action = KeyEvent.ACTION_DOWN, keyCode = KeyEvent.KEYCODE_A, downTimeMs = 30L)
+        tracker.recordKey(displayId = 7, action = KeyEvent.ACTION_DOWN, keyCode = KeyEvent.KEYCODE_B, downTimeMs = 35L)
+        tracker.recordKey(displayId = 7, action = KeyEvent.ACTION_UP, keyCode = KeyEvent.KEYCODE_B, downTimeMs = 35L)
+
+        val drained = tracker.drainAll()
+        assertEquals(1, drained.mice.size)
+        assertEquals(0, drained.mice[0].displayId)
+        assertEquals(120f, drained.mice[0].x, 0f)
+        assertEquals(240f, drained.mice[0].y, 0f)
+
+        assertEquals(1, drained.touches.size)
+        assertEquals(7, drained.touches[0].displayId)
+        assertEquals(listOf(1), drained.touches[0].pointerIds.toList())
+
+        assertEquals(1, drained.keys.size)
+        assertEquals(KeyEvent.KEYCODE_A, drained.keys[0].keyCode)
+
+        // Second drain must be empty.
+        val emptyDrain = tracker.drainAll()
+        assertTrue(emptyDrain.mice.isEmpty())
+        assertTrue(emptyDrain.touches.isEmpty())
+        assertTrue(emptyDrain.keys.isEmpty())
+    }
+
     private fun createPingService(onPing: () -> String): ITetherlyProService {
         return Proxy.newProxyInstance(
             ITetherlyProService::class.java.classLoader,
@@ -945,6 +1055,7 @@ class ProInputDispatcherTest {
         acceptInjections: Boolean = true,
         onMotion: (Int) -> Unit = {},
         onInjectText: (String) -> Unit = {},
+        onDeviceAction: (Int) -> Unit = {},
         binderAlive: AtomicBoolean = AtomicBoolean(true),
         callLog: MutableList<String>? = null,
         createdDisplayId: Int = 0,
@@ -1001,6 +1112,7 @@ class ProInputDispatcherTest {
                     val did = args!![0] as Int
                     val action = args[1] as Int
                     callLog?.add("deviceAction:$did:$action")
+                    onDeviceAction(action)
                     when (action) {
                         6 -> screenPowerOffState.set(!screenPowerOffState.get())
                         10 -> screenPowerOffState.set(false)

@@ -44,5 +44,6 @@ interface ITetherlyProService {
     boolean injectText(int displayId, String text) = 13;
     boolean performDeviceAction(int displayId, int action) = 14;
     boolean setClipboardText(String text) = 15;
+    boolean registerClient(IBinder token) = 16;
     void destroy() = 16777114;
 }

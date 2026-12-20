@@ -133,4 +133,66 @@ class CodecPoliciesTest {
         assertEquals(0, backoff.consecutiveFailures)
         assertTrue(backoff.canAttemptConfigure(9_001L))
     }
+
+    @Test
+    fun decoderInputBufferPolicyGrowsBoundedlyForOversizedIdrsAndResetsBeforeFallbackConfigure() {
+        assertEquals(
+            DecoderInputBufferPolicy.DEFAULT_MIN_MAX_INPUT_BYTES,
+            DecoderInputBufferPolicy.effectiveMaxInputSize(0),
+        )
+        assertEquals(
+            DecoderInputBufferPolicy.MAX_INPUT_BYTES_CEILING,
+            DecoderInputBufferPolicy.effectiveMaxInputSize(64 * 1024 * 1024),
+        )
+
+        // Packet that fits needs no reconfigure.
+        val fits = DecoderInputBufferPolicy.planOversizedPacket(
+            payloadBytes = 512 * 1024,
+            bufferRemainingBytes = 2 * 1024 * 1024,
+            currentRequiredMaxInputBytes = DecoderInputBufferPolicy.DEFAULT_MIN_MAX_INPUT_BYTES,
+        )
+        assertFalse(fits.needsReconfigure)
+        assertEquals(DecoderInputBufferPolicy.DEFAULT_MIN_MAX_INPUT_BYTES, fits.nextRequiredMaxInputBytes)
+
+        // Large 4K/lossless 3 MiB IDR exceeding 2 MiB buffer triggers reconfigure with headroom.
+        val oversized = DecoderInputBufferPolicy.planOversizedPacket(
+            payloadBytes = 3 * 1024 * 1024,
+            bufferRemainingBytes = 2 * 1024 * 1024,
+            currentRequiredMaxInputBytes = DecoderInputBufferPolicy.DEFAULT_MIN_MAX_INPUT_BYTES,
+        )
+        assertTrue(oversized.needsReconfigure)
+        assertTrue(oversized.nextRequiredMaxInputBytes >= 3 * 1024 * 1024 + 256 * 1024)
+
+        // Once already at ceiling, stops triggering infinite reconfigure loops.
+        val atCeiling = DecoderInputBufferPolicy.planOversizedPacket(
+            payloadBytes = 20 * 1024 * 1024,
+            bufferRemainingBytes = 4 * 1024 * 1024,
+            currentRequiredMaxInputBytes = DecoderInputBufferPolicy.MAX_INPUT_BYTES_CEILING,
+        )
+        assertFalse(atCeiling.needsReconfigure)
+        assertEquals(DecoderInputBufferPolicy.MAX_INPUT_BYTES_CEILING, atCeiling.nextRequiredMaxInputBytes)
+
+        // Primary configure failure MUST call resetCodec() before configureFallback().
+        val steps = mutableListOf<String>()
+        val usedFallback = DecoderInputBufferPolicy.configureWithResetFallback(
+            configurePrimary = {
+                steps += "primary"
+                throw IllegalArgumentException("unsupported low-latency key")
+            },
+            resetCodec = { steps += "reset" },
+            configureFallback = { steps += "fallback" },
+        )
+        assertTrue(usedFallback)
+        assertEquals(listOf("primary", "reset", "fallback"), steps)
+
+        // Primary configure success skips reset and fallback.
+        val okSteps = mutableListOf<String>()
+        val okFallback = DecoderInputBufferPolicy.configureWithResetFallback(
+            configurePrimary = { okSteps += "primary" },
+            resetCodec = { okSteps += "reset" },
+            configureFallback = { okSteps += "fallback" },
+        )
+        assertFalse(okFallback)
+        assertEquals(listOf("primary"), okSteps)
+    }
 }

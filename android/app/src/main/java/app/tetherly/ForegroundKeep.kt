@@ -105,6 +105,51 @@ internal object ForegroundNotificationPolicy {
     fun shouldPostAlertNotification(mainForeground: Boolean): Boolean = !mainForeground
 }
 
+/** Ensures background notifications & alerts stay alive once paired/connected without requiring NotifyListener. */
+internal object ForegroundKeepAutoStartPolicy {
+    fun shouldStartFromActivity(
+        isUiForeground: Boolean,
+        connState: Int,
+        serviceState: ForegroundKeepState,
+        hostActionBusy: Boolean = false,
+        retryFailedAllowed: Boolean = true,
+    ): Boolean {
+        if (!isUiForeground || hostActionBusy) return false
+        if (connState != 2) return false
+        return when (serviceState) {
+            ForegroundKeepState.STOPPED,
+            ForegroundKeepState.TIMED_OUT -> true
+            ForegroundKeepState.FAILED -> retryFailedAllowed
+            ForegroundKeepState.STARTING,
+            ForegroundKeepState.RUNNING,
+            ForegroundKeepState.RESTART_PENDING -> false
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin recovery policy for Android 15 `dataSync` 6-hour timeouts and Android 12-16
+ * background FGS start restrictions:
+ * - Never schedules a background restart after `onTimeout()`; defers restart until UI becomes visible
+ *   so the process gains TOP start eligibility and resets Android 15's dataSync quota.
+ * - Prevents `NotifyListener.onListenerConnected()` from calling `startForegroundService()` while
+ *   backgrounded.
+ */
+internal object ForegroundTimeoutRecoveryPolicy {
+    fun shouldScheduleBackgroundRestartAfterTimeout(uiForeground: Boolean): Boolean = false
+
+    fun shouldRestartOnUiVisible(
+        uiForeground: Boolean,
+        serviceState: ForegroundKeepState,
+        stopRequested: Boolean,
+    ): Boolean {
+        if (!uiForeground || stopRequested) return false
+        return serviceState == ForegroundKeepState.TIMED_OUT
+    }
+
+    fun shouldStartFromNotifyListener(uiForeground: Boolean): Boolean = uiForeground
+}
+
 /**
  * Pure-Kotlin active resumed-Activity tracker feeding [ForegroundKeep.setUiVisibility].
  *
@@ -257,14 +302,12 @@ class ForegroundKeep : Service() {
 
     private fun handleTimeout(startId: Int) {
         if (!lifecycle.markTimedOut()) return
-        // Deliberate stop on the Android 15 dataSync timeout path
-        // (SessionOwnershipPolicy: FGS_TIMEOUT -> teardown) — end the native
-        // session now, and RestartCoordinator brings both the service and the
-        // session back within the restart delay.
-        TetherlyApp.instance.session.stop()
+        // Android 15 dataSync 6-hour quota reached: keep the native session alive
+        // while the OS keeps the process resident (SessionOwnershipPolicy: FGS_TIMEOUT
+        // -> no teardown) and do NOT schedule a background restart while !uiForeground.
+        // Restart is deferred until ForegroundKeep.setUiVisibility(true, ...) resumes
+        // in foreground, which grants TOP FGS eligibility and resets the quota.
         stopForeground(STOP_FOREGROUND_REMOVE)
-        RestartCoordinator.schedule(applicationContext)
-        lifecycle.markRestartPending()
         stopSelf(startId)
     }
 
@@ -274,14 +317,15 @@ class ForegroundKeep : Service() {
         stopBackgroundPolling()
         ioScope.cancel()
         unregisterClipboardWatcher()
-        // The service being destroyed (timeout restart, explicit stop, or
-        // system reclaim) does not itself mean the native session should die:
-        // a paired install's session must survive transient service churn so
-        // notification forwarding resumes when the service restarts. The
-        // timeout path already stopped the session deliberately; a plain
-        // system destroy leaves it attached. Only mark state bookkeeping.
-        // (SessionOwnershipPolicy: SERVICE_DESTROYED -> no teardown.)
-        if (lifecycle.state != ForegroundKeepState.RESTART_PENDING) lifecycle.markStopped()
+        // The service being destroyed (timeout, explicit stop, or system reclaim)
+        // does not itself tear down the native session (SessionOwnershipPolicy:
+        // SERVICE_DESTROYED -> no teardown). Preserve TIMED_OUT so returning to
+        // foreground restarts ForegroundKeep cleanly.
+        if (lifecycle.state != ForegroundKeepState.RESTART_PENDING &&
+            lifecycle.state != ForegroundKeepState.TIMED_OUT
+        ) {
+            lifecycle.markStopped()
+        }
         super.onDestroy()
     }
 
@@ -524,7 +568,6 @@ class ForegroundKeep : Service() {
         private const val FILE_NOTIF_BASE_ID = 100
         private const val HANDOFF_NOTIF_BASE_ID = 200
         private const val BG_POLL_MS = 1_500L
-        private const val RESTART_DELAY_MS = 1_000L
         const val ACTION_STOP_LOCATE = "app.tetherly.action.STOP_LOCATE"
         const val EXTRA_LOCATE_REQUEST_ID = "locate_request_id"
         private val handoffNotifPool = BoundedNotificationIdPool(
@@ -535,6 +578,7 @@ class ForegroundKeep : Service() {
         private var postedLocateNotifRequestId: String? = null
         private val lifecycle = ForegroundKeepStateMachine()
         private val stopRequested = AtomicBoolean(false)
+        private val startStopLock = Any()
 
         @Volatile
         private var uiForeground: Boolean = false
@@ -542,16 +586,46 @@ class ForegroundKeep : Service() {
         @Volatile
         private var mainForeground: Boolean = false
 
-        fun setUiForeground(foreground: Boolean) {
+        fun isUiForeground(): Boolean = uiForeground
+
+        fun setUiForeground(foreground: Boolean, ctx: Context? = null) {
             uiForeground = foreground
             if (!foreground) {
                 mainForeground = false
+            } else {
+                maybeRecoverTimedOutOnForeground(ctx)
             }
         }
 
-        fun setUiVisibility(uiForeground: Boolean, mainForeground: Boolean) {
+        fun setUiVisibility(
+            uiForeground: Boolean,
+            mainForeground: Boolean,
+            ctx: Context? = null,
+        ) {
             this.uiForeground = uiForeground
             this.mainForeground = mainForeground
+            if (uiForeground) {
+                maybeRecoverTimedOutOnForeground(ctx)
+            }
+        }
+
+        private fun maybeRecoverTimedOutOnForeground(ctx: Context?) {
+            if (!ForegroundTimeoutRecoveryPolicy.shouldRestartOnUiVisible(
+                    uiForeground = uiForeground,
+                    serviceState = lifecycle.state,
+                    stopRequested = stopRequested.get(),
+                )
+            ) {
+                return
+            }
+            val appCtx = ctx?.applicationContext
+                ?: try {
+                    TetherlyApp.instance.applicationContext
+                } catch (_: Throwable) {
+                    null
+                }
+                ?: return
+            startIfSessionConnected(appCtx)
         }
 
         /** Current service lifecycle, safe to read from the Compose poller. */
@@ -559,31 +633,58 @@ class ForegroundKeep : Service() {
             get() = lifecycle.state
 
         fun start(ctx: Context) {
-            stopRequested.set(false)
-            if (!lifecycle.markStarting()) return
-            RestartCoordinator.cancel()
-            try {
+            synchronized(startStopLock) {
+                stopRequested.set(false)
                 // Attach before the asynchronous service callback so a
                 // notification arriving immediately after listener connect is
                 // not silently dropped. Idempotent: Application.onCreate may
                 // already have auto-started a paired install.
                 TetherlyApp.instance.session.ensureStarted()
-                val i = Intent(ctx, ForegroundKeep::class.java)
-                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
-            } catch (_: Throwable) {
-                lifecycle.markFailed()
+                if (Build.VERSION.SDK_INT >= 31 && !uiForeground) {
+                    return
+                }
+                if (!lifecycle.markStarting()) return
+                try {
+                    val i = Intent(ctx, ForegroundKeep::class.java)
+                    if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+                } catch (_: Throwable) {
+                    lifecycle.markFailed()
+                }
+            }
+        }
+
+        /** Starts ForegroundKeep only if the native session is already live-connected, without re-attaching it. */
+        fun startIfSessionConnected(ctx: Context): Boolean {
+            synchronized(startStopLock) {
+                if (Build.VERSION.SDK_INT >= 31 && !uiForeground) return false
+                if (TetherlyApp.instance.session.state() != 2) return false
+                stopRequested.set(false)
+                if (!lifecycle.markStarting()) return false
+                if (stopRequested.get() || TetherlyApp.instance.session.state() != 2) {
+                    lifecycle.markStopped()
+                    return false
+                }
+                return try {
+                    val i = Intent(ctx, ForegroundKeep::class.java)
+                    if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+                    true
+                } catch (_: Throwable) {
+                    lifecycle.markFailed()
+                    false
+                }
             }
         }
 
         /** Explicit stop: tears down both the service and the native session
          *  (SessionOwnershipPolicy: EXPLICIT_STOP -> teardown). */
         fun stop(ctx: Context) {
-            RestartCoordinator.cancel()
-            stopRequested.set(true)
-            lifecycle.markStopped()
-            stopLocate(ctx.applicationContext, null)
-            TetherlyApp.instance.session.stop()
-            ctx.stopService(Intent(ctx, ForegroundKeep::class.java))
+            synchronized(startStopLock) {
+                stopRequested.set(true)
+                lifecycle.markStopped()
+                stopLocate(ctx.applicationContext, null)
+                TetherlyApp.instance.session.stop()
+                ctx.stopService(Intent(ctx, ForegroundKeep::class.java))
+            }
         }
 
         fun startLocateAlarm(
@@ -884,35 +985,6 @@ class ForegroundKeep : Service() {
             } catch (_: Throwable) {
                 null
             }
-    }
-
-    private object RestartCoordinator {
-        private val handler = Handler(Looper.getMainLooper())
-        private var token = 0L
-        private var pending: Runnable? = null
-
-        @Synchronized
-        fun schedule(ctx: Context) {
-            pending?.let(handler::removeCallbacks)
-            val current = ++token
-            val app = ctx.applicationContext
-            val restart = Runnable {
-                synchronized(this) {
-                    if (current != token) return@Runnable
-                    pending = null
-                }
-                ForegroundKeep.start(app)
-            }
-            pending = restart
-            handler.postDelayed(restart, RESTART_DELAY_MS)
-        }
-
-        @Synchronized
-        fun cancel() {
-            ++token
-            pending?.let(handler::removeCallbacks)
-            pending = null
-        }
     }
 }
 

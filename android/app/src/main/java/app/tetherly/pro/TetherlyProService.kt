@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.RemoteException
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -41,6 +42,171 @@ internal fun computeMotionPointerPressure(action: Int, pointerIndex: Int): Float
         MotionEvent.ACTION_HOVER_EXIT -> 0f
         else -> 1f
     }
+
+internal data class HeldMouseSnapshot(
+    val displayId: Int,
+    val x: Float,
+    val y: Float,
+    val downTimeMs: Long,
+)
+
+internal data class HeldTouchSnapshot(
+    val displayId: Int,
+    val downTimeMs: Long,
+    val pointerIds: IntArray,
+    val xs: FloatArray,
+    val ys: FloatArray,
+)
+
+internal data class HeldKeySnapshot(
+    val displayId: Int,
+    val keyCode: Int,
+    val downTimeMs: Long,
+)
+
+internal data class HeldInputsDrain(
+    val mice: List<HeldMouseSnapshot>,
+    val touches: List<HeldTouchSnapshot>,
+    val keys: List<HeldKeySnapshot>,
+)
+
+/**
+ * Pure-Kotlin server-side tracker of currently held mouse presses, touch pointers,
+ * and keyboard keys in `TetherlyProService` so unexpected client process death
+ * (`IBinder.DeathRecipient`) cleanly cancels every held input.
+ */
+internal class ProServiceHeldInputTracker {
+    private val lock = Any()
+    private val heldMice = HashMap<Int, HeldMouseSnapshot>()
+    private val heldTouchDownTimes = HashMap<Int, Long>()
+    private val heldTouchPointers = HashMap<Int, LinkedHashMap<Int, Pair<Float, Float>>>()
+    private val heldKeys = HashMap<Int, HashMap<Int, Long>>()
+
+    fun recordMotion(
+        displayId: Int,
+        action: Int,
+        pointerCount: Int,
+        pointerIds: IntArray,
+        xs: FloatArray,
+        ys: FloatArray,
+        source: Int,
+        downTimeMs: Long,
+    ) {
+        if (pointerCount <= 0) return
+        val masked = action and MotionEvent.ACTION_MASK
+        synchronized(lock) {
+            if (source == InputDevice.SOURCE_MOUSE) {
+                when (masked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        heldMice[displayId] = HeldMouseSnapshot(displayId, xs[0], ys[0], downTimeMs)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (heldMice.containsKey(displayId)) {
+                            heldMice[displayId] = HeldMouseSnapshot(displayId, xs[0], ys[0], downTimeMs)
+                        }
+                    }
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        heldMice.remove(displayId)
+                    }
+                }
+            } else {
+                when (masked) {
+                    MotionEvent.ACTION_DOWN,
+                    MotionEvent.ACTION_POINTER_DOWN,
+                    MotionEvent.ACTION_MOVE -> {
+                        heldTouchDownTimes[displayId] = downTimeMs
+                        val pointers = LinkedHashMap<Int, Pair<Float, Float>>(pointerCount)
+                        for (i in 0 until pointerCount) {
+                            pointers[pointerIds[i]] = xs[i] to ys[i]
+                        }
+                        heldTouchPointers[displayId] = pointers
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val upIdx = (action and MotionEvent.ACTION_POINTER_INDEX_MASK) ushr MotionEvent.ACTION_POINTER_INDEX_SHIFT
+                        val pointers = LinkedHashMap<Int, Pair<Float, Float>>(pointerCount)
+                        for (i in 0 until pointerCount) {
+                            if (i != upIdx) {
+                                pointers[pointerIds[i]] = xs[i] to ys[i]
+                            }
+                        }
+                        if (pointers.isEmpty()) {
+                            heldTouchPointers.remove(displayId)
+                            heldTouchDownTimes.remove(displayId)
+                        } else {
+                            heldTouchPointers[displayId] = pointers
+                        }
+                    }
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        heldTouchPointers.remove(displayId)
+                        heldTouchDownTimes.remove(displayId)
+                    }
+                }
+            }
+        }
+    }
+
+    fun recordKey(displayId: Int, action: Int, keyCode: Int, downTimeMs: Long) {
+        synchronized(lock) {
+            when (action) {
+                KeyEvent.ACTION_DOWN -> {
+                    val map = heldKeys.getOrPut(displayId) { HashMap() }
+                    map.putIfAbsent(keyCode, downTimeMs)
+                }
+                KeyEvent.ACTION_UP -> {
+                    val map = heldKeys[displayId]
+                    if (map != null) {
+                        map.remove(keyCode)
+                        if (map.isEmpty()) {
+                            heldKeys.remove(displayId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun drainAll(): HeldInputsDrain = synchronized(lock) {
+        val mice = heldMice.values.toList()
+        heldMice.clear()
+
+        val touches = ArrayList<HeldTouchSnapshot>(heldTouchPointers.size)
+        for ((displayId, pointers) in heldTouchPointers) {
+            if (pointers.isEmpty()) continue
+            val count = pointers.size
+            val ids = IntArray(count)
+            val xs = FloatArray(count)
+            val ys = FloatArray(count)
+            var idx = 0
+            for ((pid, pt) in pointers) {
+                ids[idx] = pid
+                xs[idx] = pt.first
+                ys[idx] = pt.second
+                idx++
+            }
+            touches += HeldTouchSnapshot(
+                displayId = displayId,
+                downTimeMs = heldTouchDownTimes[displayId] ?: 0L,
+                pointerIds = ids,
+                xs = xs,
+                ys = ys,
+            )
+        }
+        heldTouchPointers.clear()
+        heldTouchDownTimes.clear()
+
+        val keys = ArrayList<HeldKeySnapshot>()
+        for ((displayId, keyMap) in heldKeys) {
+            for ((keyCode, downTime) in keyMap) {
+                keys += HeldKeySnapshot(displayId, keyCode, downTime)
+            }
+        }
+        heldKeys.clear()
+
+        HeldInputsDrain(mice = mice, touches = touches, keys = keys)
+    }
+}
 
 /**
  * Privileged Shizuku `UserService` running under `uid=2000` (`shell`) or `root`.
@@ -73,6 +239,10 @@ class TetherlyProService : ITetherlyProService.Stub {
     private val displayLock = Any()
     private var virtualDisplay: VirtualDisplay? = null
     private var activeVirtualDisplayId: Int = Display.INVALID_DISPLAY
+    private val clientLock = Any()
+    private var registeredClientToken: IBinder? = null
+    private var registeredDeathRecipient: IBinder.DeathRecipient? = null
+    private val heldInputTracker = ProServiceHeldInputTracker()
     private val clipboardThread by lazy {
         HandlerThread("TetherlyProServiceClip").apply {
             isDaemon = true
@@ -334,7 +504,22 @@ class TetherlyProService : ITetherlyProService.Stub {
             0,
         ) ?: return false
         return try {
-            InputBridge.inject(event, displayId)
+            val injected = InputBridge.inject(event, displayId)
+            if (injected || (action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_UP ||
+                (action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_CANCEL
+            ) {
+                heldInputTracker.recordMotion(
+                    displayId = displayId,
+                    action = action,
+                    pointerCount = pointerCount,
+                    pointerIds = pointerIds,
+                    xs = xs,
+                    ys = ys,
+                    source = source,
+                    downTimeMs = downTimeMs,
+                )
+            }
+            injected
         } finally {
             event.recycle()
         }
@@ -406,7 +591,11 @@ class TetherlyProService : ITetherlyProService.Stub {
             0,
             InputDevice.SOURCE_KEYBOARD,
         )
-        return InputBridge.inject(event, displayId)
+        val injected = InputBridge.inject(event, displayId)
+        if (injected || action == KeyEvent.ACTION_UP) {
+            heldInputTracker.recordKey(displayId, action, keyCode, downTimeMs)
+        }
+        return injected
     }
 
     override fun injectText(displayId: Int, text: String?): Boolean {
@@ -484,6 +673,125 @@ class TetherlyProService : ITetherlyProService.Stub {
         return ok
     }
 
+    override fun registerClient(token: IBinder?): Boolean {
+        if (destroyed || token == null) return false
+        val recipient = IBinder.DeathRecipient {
+            onClientBinderDied(token)
+        }
+        synchronized(clientLock) {
+            if (destroyed) return false
+            unlinkRegisteredClientLocked()
+            registeredClientToken = token
+            registeredDeathRecipient = recipient
+        }
+        return try {
+            token.linkToDeath(recipient, 0)
+            true
+        } catch (e: RemoteException) {
+            Log.w(TAG, "registerClient: token already dead: ${e.message}")
+            onClientBinderDied(token)
+            false
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerClient: linkToDeath failed: ${t.message}")
+            synchronized(clientLock) {
+                if (registeredClientToken === token) {
+                    registeredClientToken = null
+                    registeredDeathRecipient = null
+                }
+            }
+            false
+        }
+    }
+
+    private fun unlinkRegisteredClientLocked() {
+        val prevToken = registeredClientToken
+        val prevRecipient = registeredDeathRecipient
+        registeredClientToken = null
+        registeredDeathRecipient = null
+        if (prevToken != null && prevRecipient != null) {
+            try {
+                prevToken.unlinkToDeath(prevRecipient, 0)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun onClientBinderDied(deadToken: IBinder) {
+        val shouldClean = synchronized(clientLock) {
+            if (destroyed || registeredClientToken !== deadToken) {
+                false
+            } else {
+                unlinkRegisteredClientLocked()
+                true
+            }
+        }
+        if (!shouldClean) return
+        Log.w(TAG, "Client process died unexpectedly; restoring screen power, cancelling held inputs, and releasing virtual display")
+        cleanupOnClientDeathOrDestroy()
+    }
+
+    private fun cleanupOnClientDeathOrDestroy() {
+        if (screenOff) {
+            DisplayPowerBridge.setPhysicalDisplayPower(false)
+            screenOff = false
+        }
+        cancelAllTrackedHeldInputs()
+        releaseVirtualDisplay()
+    }
+
+    private fun cancelAllTrackedHeldInputs() {
+        val drained = heldInputTracker.drainAll()
+        val now = SystemClock.uptimeMillis()
+        for (mouse in drained.mice) {
+            try {
+                injectMotion(
+                    mouse.displayId,
+                    MotionEvent.ACTION_CANCEL,
+                    1,
+                    intArrayOf(0),
+                    floatArrayOf(mouse.x),
+                    floatArrayOf(mouse.y),
+                    InputDevice.SOURCE_MOUSE,
+                    0,
+                    mouse.downTimeMs,
+                    now,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        for (touch in drained.touches) {
+            try {
+                injectMotion(
+                    touch.displayId,
+                    MotionEvent.ACTION_CANCEL,
+                    touch.pointerIds.size,
+                    touch.pointerIds,
+                    touch.xs,
+                    touch.ys,
+                    InputDevice.SOURCE_TOUCHSCREEN,
+                    0,
+                    touch.downTimeMs,
+                    now,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        for (key in drained.keys) {
+            try {
+                injectKey(
+                    key.displayId,
+                    KeyEvent.ACTION_UP,
+                    key.keyCode,
+                    0,
+                    0,
+                    key.downTimeMs,
+                    now,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun applyPrimaryClip(ctx: Context, text: String): Boolean {
         return try {
             val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return false
@@ -504,11 +812,10 @@ class TetherlyProService : ITetherlyProService.Stub {
     override fun destroy() {
         if (destroyed) return
         destroyed = true
-        if (screenOff) {
-            DisplayPowerBridge.setPhysicalDisplayPower(false)
-            screenOff = false
+        synchronized(clientLock) {
+            unlinkRegisteredClientLocked()
         }
-        releaseVirtualDisplay()
+        cleanupOnClientDeathOrDestroy()
         try {
             clipboardThread.quitSafely()
         } catch (_: Throwable) {

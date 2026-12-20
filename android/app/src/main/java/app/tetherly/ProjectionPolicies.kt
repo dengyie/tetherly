@@ -81,7 +81,9 @@ data class FgsStartResolution(
 )
 
 /**
- * Pure-Kotlin API 34+ foreground service type planner and `SecurityException` fallback policy.
+ * Pure-Kotlin API 34+ foreground service type planner and `SecurityException` /
+ * `IllegalStateException` (covering `ForegroundServiceStartNotAllowedException` on
+ * Android 12-16) fallback policy.
  *
  * When Android 14+ rejects `MEDIA_PROJECTION | MICROPHONE` due to background FGS eligibility
  * restrictions, falls back cleanly to `MEDIA_PROJECTION` alone and downgrades audio capture.
@@ -157,9 +159,10 @@ object FgsFallbackPolicy {
                 effectiveHasRecordAudio = p.allowAudioCapture,
                 microphoneFallbackTriggered = false,
             )
-        } catch (se: SecurityException) {
+        } catch (e: Throwable) {
             val fallbackTypes = p.fallbackFgsTypes
-            if (fallbackTypes != null) {
+            val retryable = e is SecurityException || e is IllegalStateException
+            if (retryable && fallbackTypes != null) {
                 try {
                     starter(fallbackTypes)
                     FgsStartResolution(
@@ -174,7 +177,7 @@ object FgsFallbackPolicy {
                         effectiveFgsTypes = 0,
                         effectiveHasRecordAudio = false,
                         microphoneFallbackTriggered = true,
-                        errorMessage = t.message ?: se.message ?: "SecurityException",
+                        errorMessage = t.message ?: e.message ?: e.javaClass.simpleName,
                     )
                 }
             } else {
@@ -183,18 +186,28 @@ object FgsFallbackPolicy {
                     effectiveFgsTypes = 0,
                     effectiveHasRecordAudio = false,
                     microphoneFallbackTriggered = false,
-                    errorMessage = se.message ?: "SecurityException",
+                    errorMessage = e.message ?: e.javaClass.simpleName,
                 )
             }
-        } catch (t: Throwable) {
-            FgsStartResolution(
-                started = false,
-                effectiveFgsTypes = 0,
-                effectiveHasRecordAudio = false,
-                microphoneFallbackTriggered = false,
-                errorMessage = t.message ?: "unknown",
-            )
         }
+    }
+}
+
+/**
+ * Pure-Kotlin pre-start eligibility guard for calling `Context.startForegroundService()`
+ * from Android 12-16 (API 31+) without triggering `ForegroundServiceStartNotAllowedException`.
+ */
+object FgsStartGuardPolicy {
+    fun canStartForegroundService(
+        sdkInt: Int,
+        isUiForeground: Boolean,
+        isServiceAlreadyRunning: Boolean,
+        hasMediaProjectionConsent: Boolean = false,
+    ): Boolean {
+        if (sdkInt < 31) return true
+        if (isServiceAlreadyRunning) return true
+        if (hasMediaProjectionConsent) return true
+        return isUiForeground
     }
 }
 
