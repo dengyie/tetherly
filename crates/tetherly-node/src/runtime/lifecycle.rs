@@ -664,6 +664,8 @@ impl Node {
                 s.insert(tetherly_core::drag::DRAG_HOP_CAP.to_string());
                 // v0.4.1: receives digest-trailer (streamed) transfers.
                 s.insert(tetherly_core::FILE_STREAM_CAP.to_string());
+                s.insert(tetherly_core::FILE_KEY_CAP.to_string());
+                s.insert(tetherly_core::IK_CONFIRM_CAP.to_string());
                 s.insert("handoff".to_string());
                 s.insert("media".to_string());
                 s.insert("power".to_string());
@@ -2450,6 +2452,43 @@ impl Node {
             SessionEvent::FileOffer(offer) => {
                 let total: u64 = offer.files.iter().map(|f| f.size).sum();
                 let tid = offer.transfer_id.clone();
+                let peer_requires_file_key = sess
+                    .peer_hello
+                    .caps
+                    .iter()
+                    .any(|c| c == tetherly_core::FILE_KEY_CAP)
+                    || self.peer_has_cap(peer, tetherly_core::FILE_KEY_CAP);
+                match offer.decode_file_key() {
+                    Err(e) => {
+                        warn!(%e, transfer = %tid, peer = %peer, "refused file offer with invalid file_key");
+                        let decision = tetherly_core::FileDecision {
+                            transfer_id: tid,
+                            resume_from: None,
+                            reverse_pull: false,
+                        };
+                        if let Ok(frame) = decision.reject_frame() {
+                            let _ = sess.send_bounded(frame).await;
+                        }
+                        return Ok(());
+                    }
+                    Ok(None) if peer_requires_file_key => {
+                        warn!(
+                            transfer = %tid,
+                            peer = %peer,
+                            "refused file offer missing file_key from filekey=1 peer"
+                        );
+                        let decision = tetherly_core::FileDecision {
+                            transfer_id: tid,
+                            resume_from: None,
+                            reverse_pull: false,
+                        };
+                        if let Ok(frame) = decision.reject_frame() {
+                            let _ = sess.send_bounded(frame).await;
+                        }
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                }
                 let hint = {
                     let hubs = self.shared.hubs.lock().expect("hubs");
                     hubs.resume.claim(peer, &tid, total)
@@ -3256,6 +3295,7 @@ mod tests {
                     source: OutboundSource::Bytes(vec![1, 2, 3]),
                     size: 3,
                     created_mono_ms: node.shared.clock.monotonic_ms(),
+                    file_key: None,
                 },
             );
             node.shared

@@ -294,7 +294,7 @@ pub fn load_or_create_identity(dir: &Path) -> Result<Identity, StoreError> {
         return Identity::from_bytes(&bytes).map_err(|_| StoreError::Corrupt);
     }
     let id = Identity::generate().map_err(|_| StoreError::Rng)?;
-    atomic_write(&path, &id.to_bytes())?;
+    atomic_write(&path, &*id.to_bytes())?;
     Ok(id)
 }
 

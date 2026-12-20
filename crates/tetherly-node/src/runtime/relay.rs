@@ -659,6 +659,10 @@ impl Node {
             debug!(%synth_addr, ?channel, %e, "relayed channel finished with error");
         }
     }
+
+    pub(super) fn is_relay_synth_addr(addr: SocketAddr) -> bool {
+        addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::from(RELAY_SYNTH_IP))
+    }
 }
 
 #[cfg(test)]

@@ -471,6 +471,7 @@ async fn an_oversized_offer_is_refused_without_dropping_the_session() {
             bundle: None,
             sha256_trailer: false,
         }],
+        file_key: Some("11".repeat(32)),
     };
     a.send_to(&peer_b, oversized.to_frame().unwrap())
         .await

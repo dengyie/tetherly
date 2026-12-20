@@ -210,6 +210,19 @@ impl ScreenFecShard {
         let shard_index = frame.payload[20];
         let is_parity = frame.payload[21] != 0;
         let shard_len = u16::from_be_bytes(frame.payload[22..24].try_into().unwrap()) as usize;
+        if !(1..=FEC_MAX_DATA_SHARDS).contains(&(k_data_shards as usize))
+            || (m_parity_shards as usize) > FEC_MAX_PARITY_SHARDS
+        {
+            return Err(CoreError::ScreenFrame);
+        }
+        let index_limit = if is_parity {
+            m_parity_shards
+        } else {
+            k_data_shards
+        };
+        if shard_index >= index_limit {
+            return Err(CoreError::ScreenFrame);
+        }
         if frame.payload.len() < FEC_HEADER_LEN + shard_len {
             return Err(CoreError::TruncatedFrame);
         }
@@ -603,8 +616,26 @@ impl ScreenFecAssembler {
     }
 
     pub fn push_shard(&mut self, shard: ScreenFecShard) -> Result<Option<ScreenFrame>, CoreError> {
+        if !(1..=FEC_MAX_DATA_SHARDS).contains(&(shard.k_data_shards as usize))
+            || (shard.m_parity_shards as usize) > FEC_MAX_PARITY_SHARDS
+            || shard.shard_index
+                >= if shard.is_parity {
+                    shard.m_parity_shards
+                } else {
+                    shard.k_data_shards
+                }
+        {
+            return Err(CoreError::ScreenFrame);
+        }
         if self.delivered == Some((shard.frame_seq, shard.block_id))
             || (self.delivered_seq > 0 && shard.frame_seq <= self.delivered_seq)
+        {
+            return Ok(None);
+        }
+        // Ignore stale out-of-order shards belonging to an earlier block so a
+        // late packet cannot discard an in-progress assembly buffer.
+        if !self.received_shards.is_empty()
+            && (shard.frame_seq, shard.block_id) < (self.current_seq, self.current_block_id)
         {
             return Ok(None);
         }
@@ -747,5 +778,84 @@ mod tests {
         // Trailing parity shards for the already-delivered block must be ignored.
         assert!(asm.push_shard(shards[2].clone()).unwrap().is_none());
         assert!(asm.push_shard(shards[3].clone()).unwrap().is_none());
+    }
+
+    #[test]
+    fn from_inner_frame_rejects_invalid_k_m_and_shard_index() {
+        let base = ScreenFecShard {
+            frame_seq: 1,
+            block_id: 0,
+            k_data_shards: 4,
+            m_parity_shards: 2,
+            shard_index: 0,
+            is_parity: false,
+            transport_seq: 0,
+            data: vec![0, 2, 0xaa, 0xbb],
+        };
+        assert!(ScreenFecShard::from_inner_frame(&base.to_inner_frame()).is_ok());
+
+        for bad in [
+            ScreenFecShard {
+                k_data_shards: 0,
+                ..base.clone()
+            },
+            ScreenFecShard {
+                k_data_shards: (FEC_MAX_DATA_SHARDS as u8) + 1,
+                ..base.clone()
+            },
+            ScreenFecShard {
+                m_parity_shards: (FEC_MAX_PARITY_SHARDS as u8) + 1,
+                ..base.clone()
+            },
+            ScreenFecShard {
+                shard_index: 4,
+                is_parity: false,
+                ..base.clone()
+            },
+            ScreenFecShard {
+                shard_index: 2,
+                is_parity: true,
+                ..base.clone()
+            },
+            ScreenFecShard {
+                m_parity_shards: 0,
+                shard_index: 0,
+                is_parity: true,
+                ..base
+            },
+        ] {
+            assert_eq!(
+                ScreenFecShard::from_inner_frame(&bad.to_inner_frame()).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+        }
+    }
+
+    #[test]
+    fn push_shard_ignores_stale_block_without_clearing_current_assembly() {
+        let rect = ScreenRect::new(0, 0, 8, 8).unwrap();
+        let make_shards = |seq: u64, block_id: u16, fill: u8| {
+            let frame =
+                ScreenFrame::raw(seq, rect, PixelFormat::Rgba8, vec![fill; 8 * 8 * 4]).unwrap();
+            let payload = frame.encode_payload().unwrap();
+            let mid = payload.len() / 2;
+            let parts = vec![payload[..mid].to_vec(), payload[mid..].to_vec()];
+            ScreenFecEncoder::encode_block(seq, block_id, &parts, 1).unwrap()
+        };
+
+        let stale_shards = make_shards(9, 0, 0x11);
+        let cur_shards = make_shards(10, 0, 0x22);
+
+        let mut asm = ScreenFecAssembler::new();
+        // Start assembling frame 10 with shard 0.
+        assert!(asm.push_shard(cur_shards[0].clone()).unwrap().is_none());
+        // A late shard from undelivered frame 9 arrives out of order: must be ignored
+        // without wiping frame 10's partial buffer or counting an unrecoverable block.
+        assert!(asm.push_shard(stale_shards[0].clone()).unwrap().is_none());
+        assert_eq!(asm.unrecoverable_blocks(), 0);
+        // Remaining shard for frame 10 completes cleanly.
+        let decoded = asm.push_shard(cur_shards[1].clone()).unwrap().unwrap();
+        assert_eq!(decoded.seq, 10);
+        assert_eq!(decoded.bytes[0], 0x22);
     }
 }

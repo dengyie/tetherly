@@ -308,6 +308,7 @@ fn noise_config(
         resume_only,
         screen_only,
         caps,
+        is_relayed: false,
     }
 }
 

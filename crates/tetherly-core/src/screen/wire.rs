@@ -1184,11 +1184,13 @@ impl ScreenFrame {
         let total_tiles = u16::from_be_bytes(self.bytes[2..4].try_into().unwrap());
         let dirty_count = u16::from_be_bytes(self.bytes[4..6].try_into().unwrap()) as usize;
 
+        const TILE_HDR_LEN: usize = 14;
         let mut offset = 6;
-        let mut tiles = Vec::with_capacity(dirty_count);
+        let max_possible = (self.bytes.len() - offset) / TILE_HDR_LEN;
+        let mut tiles = Vec::with_capacity(dirty_count.min(max_possible));
 
         for _ in 0..dirty_count {
-            if offset + 14 > self.bytes.len() {
+            if offset + TILE_HDR_LEN > self.bytes.len() {
                 return Err(CoreError::ScreenFrame);
             }
             let index = u16::from_be_bytes(self.bytes[offset..offset + 2].try_into().unwrap());
@@ -1199,13 +1201,26 @@ impl ScreenFrame {
             let patch_len =
                 u32::from_be_bytes(self.bytes[offset + 10..offset + 14].try_into().unwrap())
                     as usize;
-            offset += 14;
+            offset += TILE_HDR_LEN;
 
-            if offset + patch_len > self.bytes.len() {
+            if w == 0
+                || h == 0
+                || w > SCREEN_TILE_MAX_SIZE
+                || h > SCREEN_TILE_MAX_SIZE
+                || (x as u32 + w as u32) > self.rect.w as u32
+                || (y as u32 + h as u32) > self.rect.h as u32
+            {
                 return Err(CoreError::ScreenFrame);
             }
-            let data = self.bytes[offset..offset + patch_len].to_vec();
-            offset += patch_len;
+
+            let Some(end) = offset.checked_add(patch_len) else {
+                return Err(CoreError::ScreenFrame);
+            };
+            if end > self.bytes.len() {
+                return Err(CoreError::ScreenFrame);
+            }
+            let data = self.bytes[offset..end].to_vec();
+            offset = end;
 
             tiles.push(DirtyTile {
                 index,
@@ -1275,11 +1290,13 @@ impl ScreenFrame {
         let total_tiles = u16::from_be_bytes(self.bytes[10..12].try_into().unwrap());
         let tiles_in_chunk = u16::from_be_bytes(self.bytes[12..14].try_into().unwrap()) as usize;
 
+        const TILE_HDR_LEN: usize = 14;
         let mut offset = 14;
-        let mut tiles = Vec::with_capacity(tiles_in_chunk);
+        let max_possible = (self.bytes.len() - offset) / TILE_HDR_LEN;
+        let mut tiles = Vec::with_capacity(tiles_in_chunk.min(max_possible));
 
         for _ in 0..tiles_in_chunk {
-            if offset + 14 > self.bytes.len() {
+            if offset + TILE_HDR_LEN > self.bytes.len() {
                 return Err(CoreError::ScreenFrame);
             }
             let index = u16::from_be_bytes(self.bytes[offset..offset + 2].try_into().unwrap());
@@ -1290,13 +1307,26 @@ impl ScreenFrame {
             let patch_len =
                 u32::from_be_bytes(self.bytes[offset + 10..offset + 14].try_into().unwrap())
                     as usize;
-            offset += 14;
+            offset += TILE_HDR_LEN;
 
-            if offset + patch_len > self.bytes.len() {
+            if w == 0
+                || h == 0
+                || w > SCREEN_TILE_MAX_SIZE
+                || h > SCREEN_TILE_MAX_SIZE
+                || (x as u32 + w as u32) > self.rect.w as u32
+                || (y as u32 + h as u32) > self.rect.h as u32
+            {
                 return Err(CoreError::ScreenFrame);
             }
-            let data = self.bytes[offset..offset + patch_len].to_vec();
-            offset += patch_len;
+
+            let Some(end) = offset.checked_add(patch_len) else {
+                return Err(CoreError::ScreenFrame);
+            };
+            if end > self.bytes.len() {
+                return Err(CoreError::ScreenFrame);
+            }
+            let data = self.bytes[offset..end].to_vec();
+            offset = end;
 
             tiles.push(DirtyTile {
                 index,
@@ -1394,11 +1424,13 @@ impl ScreenFrame {
         let total_tiles = u16::from_be_bytes(self.bytes[2..4].try_into().unwrap());
         let count = u16::from_be_bytes(self.bytes[4..6].try_into().unwrap()) as usize;
 
+        const CACHE_ENTRY_HDR_LEN: usize = 17;
         let mut offset = 6;
-        let mut entries = Vec::with_capacity(count);
+        let max_possible = (self.bytes.len() - offset) / CACHE_ENTRY_HDR_LEN;
+        let mut entries = Vec::with_capacity(count.min(max_possible));
 
         for _ in 0..count {
-            if offset + 17 > self.bytes.len() {
+            if offset + CACHE_ENTRY_HDR_LEN > self.bytes.len() {
                 return Err(CoreError::ScreenFrame);
             }
             let index = u16::from_be_bytes(self.bytes[offset..offset + 2].try_into().unwrap());
@@ -1412,13 +1444,26 @@ impl ScreenFrame {
             let patch_len =
                 u32::from_be_bytes(self.bytes[offset + 13..offset + 17].try_into().unwrap())
                     as usize;
-            offset += 17;
+            offset += CACHE_ENTRY_HDR_LEN;
 
-            if offset + patch_len > self.bytes.len() {
+            if w == 0
+                || h == 0
+                || w > SCREEN_TILE_MAX_SIZE
+                || h > SCREEN_TILE_MAX_SIZE
+                || (x as u32 + w as u32) > self.rect.w as u32
+                || (y as u32 + h as u32) > self.rect.h as u32
+            {
                 return Err(CoreError::ScreenFrame);
             }
-            let data = self.bytes[offset..offset + patch_len].to_vec();
-            offset += patch_len;
+
+            let Some(end) = offset.checked_add(patch_len) else {
+                return Err(CoreError::ScreenFrame);
+            };
+            if end > self.bytes.len() {
+                return Err(CoreError::ScreenFrame);
+            }
+            let data = self.bytes[offset..end].to_vec();
+            offset = end;
 
             entries.push(CachedTileEntry {
                 index,
@@ -2278,5 +2323,117 @@ mod displays_wire_tests {
             oversize.to_frame(),
             Err(CoreError::ScreenTooLarge)
         ));
+    }
+
+    #[test]
+    fn tile_wire_decoders_reject_hostile_dimensions_and_overflowing_counts() {
+        let rect = ScreenRect::new(0, 0, 256, 256).unwrap();
+        let solid_5b = vec![TILE_SUBCODEC_SOLID, 0x11, 0x22, 0x33, 0xff];
+
+        for (x, y, w, h) in [
+            (0u16, 0u16, 0u16, 64u16),
+            (0, 0, 64, 0),
+            (0, 0, SCREEN_TILE_MAX_SIZE + 1, 64),
+            (0, 0, 64, SCREEN_TILE_MAX_SIZE + 1),
+            (0, 0, u16::MAX, u16::MAX),
+            (200, 0, 64, 64), // x + w = 264 > 256
+            (0, 200, 64, 64), // y + h = 264 > 256
+        ] {
+            let bad_tile = DirtyTile {
+                index: 0,
+                x,
+                y,
+                w,
+                h,
+                data: solid_5b.clone(),
+            };
+            let grid = ScreenFrame::encode_tile_grid(
+                1,
+                rect,
+                PixelFormat::Rgba8,
+                64,
+                16,
+                std::slice::from_ref(&bad_tile),
+            );
+            assert_eq!(grid.decode_tile_grid().unwrap_err(), CoreError::ScreenFrame);
+
+            let batch = ScreenFrame::encode_tile_batch_chunk(
+                1,
+                rect,
+                PixelFormat::Rgba8,
+                1,
+                0,
+                1,
+                64,
+                16,
+                &[bad_tile],
+            );
+            assert_eq!(
+                batch.decode_tile_batch().unwrap_err(),
+                CoreError::ScreenFrame
+            );
+
+            let cache = ScreenFrame::encode_tile_cache(
+                1,
+                rect,
+                PixelFormat::Rgba8,
+                64,
+                16,
+                &[CachedTileEntry {
+                    index: 0,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cache_hit: false,
+                    cache_id: 0,
+                    data: solid_5b.clone(),
+                }],
+            );
+            assert_eq!(
+                cache.decode_tile_cache().unwrap_err(),
+                CoreError::ScreenFrame
+            );
+        }
+
+        // Declared u16::MAX count on minimal header must fail cleanly without huge pre-alloc.
+        let tiny_grid = ScreenFrame {
+            seq: 1,
+            rect,
+            format: PixelFormat::Rgba8,
+            codec_tag: SCREEN_COMPRESS_TILE_GRID,
+            stride: 256 * 4,
+            bytes: vec![0, 64, 0, 16, 0xff, 0xff],
+        };
+        assert_eq!(
+            tiny_grid.decode_tile_grid().unwrap_err(),
+            CoreError::ScreenFrame
+        );
+
+        let tiny_batch = ScreenFrame {
+            seq: 1,
+            rect,
+            format: PixelFormat::Rgba8,
+            codec_tag: SCREEN_COMPRESS_TILE_BATCH,
+            stride: 256 * 4,
+            bytes: vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 64, 0, 16, 0xff, 0xff],
+        };
+        assert_eq!(
+            tiny_batch.decode_tile_batch().unwrap_err(),
+            CoreError::ScreenFrame
+        );
+
+        let tiny_cache = ScreenFrame {
+            seq: 1,
+            rect,
+            format: PixelFormat::Rgba8,
+            codec_tag: SCREEN_COMPRESS_TILE_CACHE,
+            stride: 256 * 4,
+            bytes: vec![0, 64, 0, 16, 0xff, 0xff],
+        };
+        assert_eq!(
+            tiny_cache.decode_tile_cache().unwrap_err(),
+            CoreError::ScreenFrame
+        );
     }
 }

@@ -128,7 +128,7 @@ fn repair_other_store(dir: &Path, id: &Identity) {
         // (0600 / user-only ACL) makes a LocalSystem process — which cannot
         // read this user's vault — able to start the daemon without
         // rotating the identity.
-        if crate::store::atomic_write(&dir.join(crate::store::IDENTITY_FILE), &id.to_bytes())
+        if crate::store::atomic_write(&dir.join(crate::store::IDENTITY_FILE), &*id.to_bytes())
             .is_ok()
         {
             tracing::info!(
@@ -145,7 +145,7 @@ fn repair_other_store(dir: &Path, id: &Identity) {
     // id is left alone — the loaded identity is authoritative for repair.
     if vault_enabled_for(dir) {
         let stale = match backend::read(&target_for(&device_id)) {
-            Some(bytes) => bytes != id.to_bytes(),
+            Some(bytes) => bytes != *id.to_bytes(),
             None => true,
         };
         if stale && !vault_store(id) {
@@ -414,7 +414,7 @@ pub fn vault_store(identity: &Identity) -> bool {
     }
     let target = target_for(&identity.device_id().to_string());
     let blob = identity.to_bytes();
-    if off_runtime(false, || backend::write(&target, &blob)) {
+    if off_runtime(false, || backend::write(&target, &*blob)) {
         tracing::info!(device_id = %identity.device_id(), "identity stored in credential vault");
         true
     } else {
@@ -540,7 +540,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let id = Identity::generate().unwrap();
         // File side exists; pointer exists; vault entry does NOT.
-        crate::store::atomic_write(&dir.join(crate::store::IDENTITY_FILE), &id.to_bytes()).unwrap();
+        crate::store::atomic_write(&dir.join(crate::store::IDENTITY_FILE), &*id.to_bytes())
+            .unwrap();
         write_ref(&dir, &id.device_id().to_string()).unwrap();
 
         // The dual-store load must serve the file side and repair the vault.

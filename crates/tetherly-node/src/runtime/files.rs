@@ -491,22 +491,37 @@ impl Node {
 
         // Peek peer without removing from `pending_out` so an unauthenticated
         // probe cannot pop a legitimate pending offer.
-        let peer_id = {
+        let (peer_id, file_key) = {
             let pending = self.shared.pending_out.lock().expect("pending");
             match pending.get(&tid) {
-                Some(entry) => entry.peer.clone(),
+                Some(entry) => (entry.peer.clone(), entry.file_key.clone()),
                 None => {
                     warn!(transfer = %tid, %peer_addr, "reverse pull for unknown transfer");
                     return Err(tetherly_net::NetError::File("unknown transfer".into()));
                 }
             }
         };
-        let expected_token = match self.file_token_for(&peer_id, &tid) {
-            Some(tok) => tok,
-            None => {
-                warn!(transfer = %tid, peer = %peer_id, %peer_addr, "reverse pull for offline peer");
-                return Err(tetherly_net::NetError::File("peer offline".into()));
+        let expected_token = match file_key {
+            Some(ref key) => {
+                if !self
+                    .shared
+                    .live
+                    .lock()
+                    .expect("live")
+                    .contains_key(&peer_id)
+                {
+                    warn!(transfer = %tid, peer = %peer_id, %peer_addr, "reverse pull for offline peer");
+                    return Err(tetherly_net::NetError::File("peer offline".into()));
+                }
+                tetherly_crypto::file_token_v2(key, tid.as_bytes())
             }
+            None => match self.file_token_for(&peer_id, &tid) {
+                Some(tok) => tok,
+                None => {
+                    warn!(transfer = %tid, peer = %peer_id, %peer_addr, "reverse pull for offline peer");
+                    return Err(tetherly_net::NetError::File("peer offline".into()));
+                }
+            },
         };
         let mut diff = 0u8;
         for (a, b) in token.iter().zip(expected_token.iter()) {
@@ -630,7 +645,7 @@ impl Node {
             debug!(transfer = %transfer_id, "deduplicated transfer: header-only data channel");
             return Ok(());
         }
-        let (accepted, source, size, resume_hint, name, mut expected, is_bundle, trailer) = {
+        let (accepted, source, size, resume_hint, name, mut expected, is_bundle, trailer, file_key) = {
             let hubs = self.shared.hubs.lock().expect("hubs");
             let t = hubs
                 .files
@@ -652,6 +667,7 @@ impl Node {
                 t.files.first().and_then(|f| f.bundle.as_deref())
                     == Some(tetherly_core::BUNDLE_DIR_TAR),
                 t.files.first().is_some_and(|f| f.sha256_trailer),
+                t.file_key,
             )
         };
         if !accepted {
@@ -668,9 +684,17 @@ impl Node {
         if total > tetherly_core::FILE_MAX {
             return Err(tetherly_net::NetError::TooLarge);
         }
-        let token = self
-            .file_token_for(&source, &transfer_id)
-            .ok_or(tetherly_net::NetError::File("no session token".into()))?;
+        let token = match file_key {
+            Some(key) => {
+                if !self.shared.live.lock().expect("live").contains_key(&source) {
+                    return Err(tetherly_net::NetError::File("no session token".into()));
+                }
+                tetherly_crypto::file_token_v2(&key, transfer_id.as_bytes())
+            }
+            None => self
+                .file_token_for(&source, &transfer_id)
+                .ok_or(tetherly_net::NetError::File("no session token".into()))?,
+        };
         if start > total || (start < total && start % tetherly_net::filechan::CHUNK as u64 != 0) {
             return Err(tetherly_net::NetError::Handshake);
         }
@@ -1534,6 +1558,19 @@ impl Node {
             .map(|p| tetherly_crypto::file_token(&p.handshake_hash, transfer_id.as_bytes()))
     }
 
+    fn prepare_outbound_file_key(
+        &self,
+        peer: &DeviceId,
+    ) -> (Option<String>, Option<tetherly_crypto::Zeroizing<[u8; 32]>>) {
+        if self.peer_has_cap(peer, tetherly_core::FILE_KEY_CAP) {
+            let key = tetherly_crypto::random_file_key();
+            let hex = tetherly_core::hex_lower(&*key);
+            (Some(hex), Some(key))
+        } else {
+            (None, None)
+        }
+    }
+
     /// Rejects an incoming file transfer, emits a rejection event, dispatches
     /// the reject frame to the peer, and returns a structured decision report.
     pub async fn user_reject_file_reported(
@@ -1873,6 +1910,7 @@ impl Node {
         // and resumed. Different content -> different id -> fresh transfer.
         let digest = tetherly_core::hex_sha256(data);
         let transfer_id = format!("tr_{}", &digest[..16]);
+        let (file_key_hex, file_key) = self.prepare_outbound_file_key(peer);
         let offer = FileOffer {
             transfer_id: transfer_id.clone(),
             files: vec![tetherly_core::FileMeta {
@@ -1882,6 +1920,7 @@ impl Node {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: file_key_hex,
         };
         self.insert_pending_out(
             transfer_id.clone(),
@@ -1891,6 +1930,7 @@ impl Node {
                 source: OutboundSource::Bytes(data.to_vec()),
                 size: data.len() as u64,
                 created_mono_ms: 0,
+                file_key,
             },
         )?;
         let now = self.shared.clock.unix_ms();
@@ -2082,9 +2122,11 @@ impl Node {
         let safe_name = meta.name.clone();
         let size = meta.size;
         let digest = meta.sha256.clone();
+        let (file_key_hex, file_key) = self.prepare_outbound_file_key(peer);
         let offer = FileOffer {
             transfer_id: transfer_id.clone(),
             files: vec![meta],
+            file_key: file_key_hex,
         };
         self.insert_pending_out(
             transfer_id.clone(),
@@ -2094,6 +2136,7 @@ impl Node {
                 source,
                 size,
                 created_mono_ms: 0,
+                file_key,
             },
         )?;
         let now = self.shared.clock.unix_ms();
@@ -2238,6 +2281,7 @@ impl Node {
             let seq = MULTI_TRANSFER_COUNTER.fetch_add(1, Ordering::Relaxed);
             let peer_short = &peer_id.as_str()[..8.min(peer_id.as_str().len())];
             let transfer_id = format!("tr_{}_{}_{seq}", &digest[..10], peer_short);
+            let (file_key_hex, file_key) = self.prepare_outbound_file_key(peer_id);
             let offer = FileOffer {
                 transfer_id: transfer_id.clone(),
                 files: vec![tetherly_core::FileMeta {
@@ -2247,6 +2291,7 @@ impl Node {
                     bundle: None,
                     sha256_trailer: false,
                 }],
+                file_key: file_key_hex,
             };
 
             self.insert_pending_out(
@@ -2257,6 +2302,7 @@ impl Node {
                     source: OutboundSource::Path(path.to_path_buf()),
                     size,
                     created_mono_ms: 0,
+                    file_key,
                 },
             )?;
 
@@ -2440,6 +2486,7 @@ impl Node {
             let seq = MULTI_BYTES_COUNTER.fetch_add(1, Ordering::Relaxed);
             let peer_short = &peer_id.as_str()[..8.min(peer_id.as_str().len())];
             let transfer_id = format!("tr_{}_{}_{seq}", &digest[..10], peer_short);
+            let (file_key_hex, file_key) = self.prepare_outbound_file_key(peer_id);
             let offer = FileOffer {
                 transfer_id: transfer_id.clone(),
                 files: vec![tetherly_core::FileMeta {
@@ -2449,6 +2496,7 @@ impl Node {
                     bundle: None,
                     sha256_trailer: false,
                 }],
+                file_key: file_key_hex,
             };
 
             self.insert_pending_out(
@@ -2459,6 +2507,7 @@ impl Node {
                     source: OutboundSource::Bytes(data.to_vec()),
                     size,
                     created_mono_ms: 0,
+                    file_key,
                 },
             )?;
 
@@ -3036,7 +3085,10 @@ impl Node {
                 );
                 return;
             };
-            let token = tetherly_crypto::file_token(&peer.handshake_hash, transfer_id.as_bytes());
+            let token = match outbound.file_key.as_ref() {
+                Some(key) => tetherly_crypto::file_token_v2(key, transfer_id.as_bytes()),
+                None => tetherly_crypto::file_token(&peer.handshake_hash, transfer_id.as_bytes()),
+            };
             (peer.file_port.unwrap_or(self.file_port()), token)
         };
         let start = decision.resume_from.unwrap_or(0);
@@ -4009,6 +4061,7 @@ mod inbound_stall_tests {
                             bundle: None,
                             sha256_trailer: false,
                         }],
+                        file_key: None,
                     },
                     now,
                     None,
@@ -4190,6 +4243,7 @@ mod stream_folder_tests {
                         bundle: Some(tetherly_core::BUNDLE_DIR_TAR.into()),
                         sha256_trailer: true,
                     }],
+                    file_key: None,
                 },
                 now,
                 resume,
@@ -4453,6 +4507,7 @@ mod dedupe_tests {
                             bundle: None,
                             sha256_trailer: false,
                         }],
+                        file_key: None,
                     },
                     node.shared.clock.unix_ms(),
                     None,
@@ -4532,6 +4587,7 @@ mod dedupe_tests {
                             bundle: None,
                             sha256_trailer: false,
                         }],
+                        file_key: None,
                     },
                     node.shared.clock.unix_ms(),
                     None,
@@ -4563,6 +4619,7 @@ mod dedupe_tests {
                 source: OutboundSource::Bytes(vec![1, 2, 3]),
                 size: 3,
                 created_mono_ms: node.shared.clock.monotonic_ms(),
+                file_key: None,
             },
         );
         node.shared.active_transfers.lock().unwrap().insert(
@@ -4614,6 +4671,7 @@ mod dedupe_tests {
                 source: OutboundSource::Bytes(vec![1; 16]),
                 size: 16,
                 created_mono_ms: 0,
+                file_key: None,
             },
         )
         .unwrap();
@@ -4685,6 +4743,7 @@ mod dedupe_tests {
                     source: OutboundSource::Bytes(vec![0u8; 10]),
                     size: 10,
                     created_mono_ms: 0,
+                    file_key: None,
                 },
                 3,
                 100,
@@ -4710,6 +4769,7 @@ mod dedupe_tests {
                 source: OutboundSource::Bytes(vec![0u8; 95]),
                 size: 95,
                 created_mono_ms: 0,
+                file_key: None,
             },
             10,
             100,
@@ -4735,6 +4795,7 @@ mod dedupe_tests {
                     source: OutboundSource::Bytes(vec![0u8; 101]),
                     size: 101,
                     created_mono_ms: 0,
+                    file_key: None,
                 },
                 10,
                 100,
@@ -4844,6 +4905,7 @@ mod file_hardening_tests {
                             bundle: None,
                             sha256_trailer: false,
                         }],
+                        file_key: None,
                     },
                     now,
                     resume_from,
@@ -5333,6 +5395,7 @@ mod file_hardening_tests {
                                 bundle: Some(tetherly_core::BUNDLE_DIR_TAR.into()),
                                 sha256_trailer: false,
                             }],
+                            file_key: None,
                         },
                         now,
                         None,
@@ -5459,6 +5522,7 @@ mod file_hardening_tests {
                             bundle: Some(tetherly_core::BUNDLE_DIR_TAR.into()),
                             sha256_trailer: true,
                         }],
+                        file_key: None,
                     },
                     now,
                     Some(start),
@@ -5475,6 +5539,7 @@ mod file_hardening_tests {
                 source: OutboundSource::Dir(scan.clone()),
                 size: scan.total,
                 created_mono_ms: 0,
+                file_key: None,
             },
         )
         .unwrap();
@@ -5527,5 +5592,315 @@ mod file_hardening_tests {
         rx.shutdown();
         let _ = std::fs::remove_dir_all(tx_dir);
         let _ = std::fs::remove_dir_all(rx_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_key_v2_rejects_downgrade_and_succeeds_after_tag_rekey() {
+        use tetherly_core::frame::{
+            decode_unix_ms, ping, FileDecision, FileDone, FileMeta, FileOffer,
+            FILE_REVERSE_PULL_MAGIC, TYPE_FILE_ACCEPT, TYPE_FILE_DONE, TYPE_FILE_OFFER,
+            TYPE_FILE_REJECT, TYPE_PONG,
+        };
+        use tetherly_core::{hex_lower, hex_sha256, TrustStore, FILE_KEY_CAP, IK_CONFIRM_CAP};
+        use tetherly_crypto::{file_token_v2, random_file_key, Identity};
+        use tetherly_net::filechan::{
+            read_header_with_timeout, recv_chunks_to_sink, send_chunks_from, FILE_HEADER_TIMEOUT,
+        };
+        use tetherly_net::session::{dial_session, SessionConfig, HANDSHAKE_TIMEOUT};
+        use tokio::io::AsyncWriteExt;
+
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("file-key-rekey");
+        node.spawn_listeners().await.unwrap();
+
+        let client_id_obj = Identity::from_secrets([0x71; 32], [0x72; 32]);
+        let client_dev_id = client_id_obj.device_id().clone();
+        let node_dev_id = node.identity().device_id().clone();
+
+        // Pre-trust each other to exercise Noise IK + IK_CONFIRM_CAP directly.
+        {
+            let mut store = node.shared.trust.lock().unwrap();
+            store
+                .put(tetherly_core::TrustedPeer {
+                    device_id: client_dev_id.clone(),
+                    id_pk: *client_id_obj.id_pk(),
+                    n_pk: *client_id_obj.n_pk(),
+                    alias: "v2-client".into(),
+                    paired_at: 1,
+                    revoked: false,
+                })
+                .unwrap();
+        }
+        let client_trust = Arc::new(std::sync::Mutex::new(
+            tetherly_core::MemoryTrustStore::default(),
+        ));
+        {
+            let mut store = client_trust.lock().unwrap();
+            store
+                .put(tetherly_core::TrustedPeer {
+                    device_id: node_dev_id.clone(),
+                    id_pk: *node.identity().id_pk(),
+                    n_pk: *node.identity().n_pk(),
+                    alias: "node".into(),
+                    paired_at: 1,
+                    revoked: false,
+                })
+                .unwrap();
+        }
+
+        let client_cfg = SessionConfig {
+            identity: client_id_obj,
+            name: "v2-client".into(),
+            platform: "linux".into(),
+            trust: client_trust,
+            lockout: Arc::new(std::sync::Mutex::new(
+                tetherly_core::session::LockoutTable::default(),
+            )),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: None,
+            pin_created_ms: 0,
+            clock: Arc::new(tetherly_core::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: false,
+            screen_only: false,
+            is_relayed: false,
+            caps: Some(vec![
+                "file".into(),
+                FILE_KEY_CAP.into(),
+                IK_CONFIRM_CAP.into(),
+            ]),
+        };
+
+        let ctrl_stream = tokio::net::TcpStream::connect(node.control_addr())
+            .await
+            .unwrap();
+        let ctrl_addr = ctrl_stream.peer_addr().unwrap();
+        let mut sess = dial_session(ctrl_stream, ctrl_addr, &client_cfg)
+            .await
+            .unwrap();
+        assert!(sess.peer_hello.caps.iter().any(|c| c == FILE_KEY_CAP));
+        assert!(sess.peer_hello.caps.iter().any(|c| c == IK_CONFIRM_CAP));
+
+        let wait_live_start = std::time::Instant::now();
+        while !node
+            .live_peers()
+            .iter()
+            .any(|p| p.device_id == client_dev_id)
+        {
+            assert!(
+                wait_live_start.elapsed() < std::time::Duration::from_secs(5),
+                "node never registered live peer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // 1. Downgrade attempt: peer advertised filekey=1 but omits file_key -> rejected.
+        let downgrade = FileOffer {
+            transfer_id: "tr_downgrade_node".into(),
+            files: vec![FileMeta {
+                name: "downgrade.txt".into(),
+                size: 4,
+                sha256: hex_sha256(b"abcd"),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: None,
+        };
+        sess.send_inner(downgrade.to_frame().unwrap())
+            .await
+            .unwrap();
+        let rej = loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("downgrade reject timeout")
+                .unwrap();
+            if f.ty == TYPE_FILE_REJECT {
+                break FileDecision::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(rej.transfer_id, "tr_downgrade_node");
+        assert!(node.offered_files().is_empty());
+
+        // 2. Malformed file_key -> rejected.
+        let malformed = FileOffer {
+            transfer_id: "tr_bad_key_node".into(),
+            files: vec![FileMeta {
+                name: "badkey.txt".into(),
+                size: 4,
+                sha256: hex_sha256(b"abcd"),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: Some("not-64-hex".into()),
+        };
+        sess.send_inner(malformed.to_frame().unwrap())
+            .await
+            .unwrap();
+        let rej_bad = loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("malformed key reject timeout")
+                .unwrap();
+            if f.ty == TYPE_FILE_REJECT {
+                break FileDecision::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(rej_bad.transfer_id, "tr_bad_key_node");
+        assert!(node.offered_files().is_empty());
+
+        // 3. Force in-band TAG_REKEY so the session's Noise handshake_hash rotates.
+        let initial_hh = *sess.handshake_hash();
+        sess.debug_force_rekey_due();
+        sess.send_inner(ping(9911)).await.unwrap();
+        loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("rekey pong timeout")
+                .unwrap();
+            if f.ty == TYPE_PONG && decode_unix_ms(&f.payload) == Some(9911) {
+                break;
+            }
+        }
+        assert_ne!(
+            *sess.handshake_hash(),
+            initial_hh,
+            "TAG_REKEY must rotate the session handshake_hash"
+        );
+
+        // 4. Inbound push (TFL2) succeeds after TAG_REKEY using file_token_v2.
+        let in_payload = b"file-key-v2-survived-tag-rekey-push".to_vec();
+        let in_sha = hex_sha256(&in_payload);
+        let in_tid = "tr_post_rekey_push".to_string();
+        let in_key = random_file_key();
+        let in_offer = FileOffer {
+            transfer_id: in_tid.clone(),
+            files: vec![FileMeta {
+                name: "post-rekey-push.txt".into(),
+                size: in_payload.len() as u64,
+                sha256: in_sha.clone(),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: Some(hex_lower(&*in_key)),
+        };
+        sess.send_inner(in_offer.to_frame().unwrap()).await.unwrap();
+        let wait_offer = std::time::Instant::now();
+        while !node.offered_files().iter().any(|t| t.transfer_id == in_tid) {
+            assert!(
+                wait_offer.elapsed() < std::time::Duration::from_secs(3),
+                "node did not register post-rekey file offer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        node.user_accept_file(&in_tid).await.unwrap();
+        let acc = loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("accept timeout")
+                .unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                break FileDecision::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(acc.transfer_id, in_tid);
+        let mut push_conn = tokio::net::TcpStream::connect(node.file_addr())
+            .await
+            .unwrap();
+        let in_tok = file_token_v2(&in_key, in_tid.as_bytes());
+        send_chunks_from(
+            &mut push_conn,
+            &in_tok,
+            &in_tid,
+            in_payload.len() as u64,
+            0,
+            &in_payload,
+        )
+        .await
+        .unwrap();
+        drop(push_conn);
+        let done = loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("file done timeout")
+                .unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done.transfer_id, in_tid);
+        assert_eq!(done.sha256, in_sha);
+        assert_eq!(
+            std::fs::read(dir.join("inbox").join("post-rekey-push.txt")).unwrap(),
+            in_payload
+        );
+
+        // 5. Outbound reverse-pull (TFLR) from Node after TAG_REKEY carries file_key and uses file_token_v2.
+        let out_payload = b"file-key-v2-survived-tag-rekey-tflr-pull".to_vec();
+        let out_tid = node
+            .offer_and_send_bytes(&client_dev_id, "post-rekey-pull.txt", &out_payload, false)
+            .await
+            .unwrap();
+        let out_offer = loop {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(3), sess.recv_inner())
+                .await
+                .expect("outbound offer timeout")
+                .unwrap();
+            if f.ty == TYPE_FILE_OFFER {
+                break FileOffer::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(out_offer.transfer_id, out_tid);
+        let out_key = out_offer
+            .decode_file_key()
+            .unwrap()
+            .expect("node must include per-transfer file_key for filekey=1 peer");
+        let out_tok = file_token_v2(&out_key, out_tid.as_bytes());
+        sess.send_inner(
+            FileDecision::accept_reverse_pull(out_tid.clone(), None)
+                .accept_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut pull_conn = tokio::net::TcpStream::connect(node.file_addr())
+            .await
+            .unwrap();
+        pull_conn.write_all(&FILE_REVERSE_PULL_MAGIC).await.unwrap();
+        pull_conn.write_all(&out_tok).await.unwrap();
+        pull_conn
+            .write_all(&(out_tid.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        pull_conn.write_all(out_tid.as_bytes()).await.unwrap();
+        pull_conn.write_all(&0u64.to_be_bytes()).await.unwrap();
+        pull_conn.flush().await.unwrap();
+
+        let (hdr_tid, hdr_total, hdr_start) =
+            read_header_with_timeout(&mut pull_conn, FILE_HEADER_TIMEOUT)
+                .await
+                .unwrap();
+        assert_eq!(hdr_tid, out_tid);
+        assert_eq!(hdr_total, out_payload.len() as u64);
+        assert_eq!(hdr_start, 0);
+        let mut received = Vec::new();
+        recv_chunks_to_sink(
+            &mut pull_conn,
+            &mut received,
+            &out_tok,
+            &out_tid,
+            hdr_total,
+            0,
+            tetherly_core::FILE_MAX,
+            tetherly_core::IncrementalSha256::new(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, out_payload);
+
+        drop(sess);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

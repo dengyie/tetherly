@@ -152,6 +152,7 @@ fn server_cfg() -> SessionConfig {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     }
 }
@@ -1302,6 +1303,7 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_txt.to_frame().unwrap())
             .await
@@ -1352,6 +1354,7 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_apk.to_frame().unwrap())
             .await
@@ -2063,6 +2066,7 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
                                         bundle: None,
                                         sha256_trailer: false,
                                     }],
+                                    file_key: None,
                                 };
                                 sess.send_inner(offer.to_frame().unwrap()).await.unwrap();
 
@@ -2230,6 +2234,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
     let good_sha_srv = good_sha.clone();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (server_done_tx, server_done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (stream, addr) = listener.accept().await.unwrap();
         let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
@@ -2251,6 +2256,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
                 bundle: Some(BUNDLE_DIR_TAR.into()),
                 sha256_trailer: true,
             }],
+            file_key: None,
         };
         sess.send_inner(bundle_offer.to_frame().unwrap())
             .await
@@ -2283,6 +2289,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
                     sha256_trailer: false,
                 },
             ],
+            file_key: None,
         };
         sess.send_inner(multi_offer.to_frame().unwrap())
             .await
@@ -2308,6 +2315,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
                 bundle: None,
                 sha256_trailer: true,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_bad.to_frame().unwrap())
             .await
@@ -2360,6 +2368,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
                 bundle: None,
                 sha256_trailer: true,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_ok.to_frame().unwrap()).await.unwrap();
         let (ok_ty, ok_dec) = loop {
@@ -2398,6 +2407,7 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
         };
         assert_eq!(done.transfer_id, tid_ok);
         assert_eq!(done.sha256, good_sha_srv);
+        let _ = server_done_tx.send(());
 
         let _ = tokio::time::timeout(Duration::from_secs(30), done_rx).await;
     });
@@ -2448,6 +2458,10 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
         good_bytes
     );
 
+    tokio::time::timeout(SUBCHANNEL_WAIT, server_done_rx)
+        .await
+        .expect("trailer_verify server did not observe TYPE_FILE_DONE before stop")
+        .expect("trailer_verify server dropped before TYPE_FILE_DONE");
     let _ = done_tx.send(());
     handle.stop();
     tokio::time::timeout(SUBCHANNEL_WAIT, server)
@@ -2722,6 +2736,7 @@ async fn android_file_transfer_progress_cancel_and_error_observability() {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_cancel.to_frame().unwrap())
             .await
@@ -2786,6 +2801,7 @@ async fn android_file_transfer_progress_cancel_and_error_observability() {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_err.to_frame().unwrap())
             .await
@@ -2823,6 +2839,7 @@ async fn android_file_transfer_progress_cancel_and_error_observability() {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer_ok.to_frame().unwrap()).await.unwrap();
         loop {
@@ -3896,6 +3913,7 @@ async fn android_direct_prefers_tflr_when_peer_fileport_nonzero_and_detach_cance
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer1.to_frame().unwrap()).await.unwrap();
         let acc1 = loop {
@@ -3949,6 +3967,7 @@ async fn android_direct_prefers_tflr_when_peer_fileport_nonzero_and_detach_cance
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         sess.send_inner(offer2.to_frame().unwrap()).await.unwrap();
         let acc2 = loop {
@@ -4519,6 +4538,7 @@ async fn outbound_upload_survives_network_change_and_rd_sends_tunnel_heartbeats(
                     bundle: None,
                     sha256_trailer: false,
                 }],
+                file_key: None,
             })
             .to_frame()
             .unwrap(),
@@ -4810,5 +4830,283 @@ async fn desktop_to_mobile_handoff_media_locate_end_to_end_and_disconnect_cleari
     assert_eq!(handle.take_locate_events_json(), "[]");
 
     handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn android_file_key_v2_rejects_downgrade_and_uses_v2_token_both_ways() {
+    use tetherly_core::frame::{
+        FileDecision, FileDone, FileMeta, FileOffer, FILE_KEY_CAP, IK_CONFIRM_CAP,
+        TYPE_FILE_ACCEPT, TYPE_FILE_DONE, TYPE_FILE_OFFER, TYPE_FILE_REJECT,
+    };
+    use tetherly_core::{hex_lower, hex_sha256};
+    use tetherly_crypto::{file_token, file_token_v2, random_file_key};
+    use tetherly_net::filechan::{
+        read_header_with_timeout, recv_chunks_to_sink, send_chunks_from, FILE_HEADER_TIMEOUT,
+    };
+    use tokio::net::TcpStream;
+
+    let file_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_file_port = file_srv.local_addr().unwrap().port();
+    let mut shared_cfg = server_cfg();
+    shared_cfg.caps = Some(vec![
+        "notify".into(),
+        "clip".into(),
+        "file".into(),
+        FILE_KEY_CAP.into(),
+        IK_CONFIRM_CAP.into(),
+        "fileport=0".into(),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let in_bytes = b"android-v2-file-key-inbound-secret".to_vec();
+    let in_sha = hex_sha256(&in_bytes);
+    let in_bytes_srv = in_bytes.clone();
+    let in_sha_srv = in_sha.clone();
+
+    let out_bytes = b"android-v2-file-key-outbound-secret".to_vec();
+    let out_bytes_srv = out_bytes.clone();
+
+    let (server_ready_out_tx, server_ready_out_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        assert!(sess.peer_hello.caps.iter().any(|c| c == FILE_KEY_CAP));
+        assert!(sess.peer_hello.caps.iter().any(|c| c == IK_CONFIRM_CAP));
+        let phone_file_port: u16 = sess
+            .peer_hello
+            .caps
+            .iter()
+            .find_map(|c| c.strip_prefix("fileport=").and_then(|s| s.parse().ok()))
+            .expect("phone must advertise bound fileport=<port>");
+        let hh = *sess.handshake_hash();
+
+        // 1. Downgrade attempt: server advertised filekey=1 but sends file_key: None -> rejected.
+        let downgrade = FileOffer {
+            transfer_id: "tr_android_downgrade".into(),
+            files: vec![FileMeta {
+                name: "downgrade.bin".into(),
+                size: 4,
+                sha256: hex_sha256(b"test"),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: None,
+        };
+        sess.send_inner(downgrade.to_frame().unwrap())
+            .await
+            .unwrap();
+        let (ty, dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(ty, TYPE_FILE_REJECT);
+        assert_eq!(dec.transfer_id, "tr_android_downgrade");
+
+        // 2. Malformed file_key -> rejected.
+        let malformed = FileOffer {
+            transfer_id: "tr_android_bad_key".into(),
+            files: vec![FileMeta {
+                name: "bad.bin".into(),
+                size: 4,
+                sha256: hex_sha256(b"test"),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: Some("GGGG".into()),
+        };
+        sess.send_inner(malformed.to_frame().unwrap())
+            .await
+            .unwrap();
+        let (ty, dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(ty, TYPE_FILE_REJECT);
+        assert_eq!(dec.transfer_id, "tr_android_bad_key");
+
+        // 3. Valid v2 file_key inbound transfer (push with file_token_v2).
+        let in_tid = "tr_android_v2_ok".to_string();
+        let in_key = random_file_key();
+        let offer_ok = FileOffer {
+            transfer_id: in_tid.clone(),
+            files: vec![FileMeta {
+                name: "secret-v2.txt".into(),
+                size: in_bytes_srv.len() as u64,
+                sha256: in_sha_srv.clone(),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: Some(hex_lower(&*in_key)),
+        };
+        sess.send_inner(offer_ok.to_frame().unwrap()).await.unwrap();
+        let (ty, dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(ty, TYPE_FILE_ACCEPT);
+        assert_eq!(dec.transfer_id, in_tid);
+
+        let mut data_conn = TcpStream::connect(format!("127.0.0.1:{phone_file_port}"))
+            .await
+            .unwrap();
+        let v2_tok = file_token_v2(&in_key, in_tid.as_bytes());
+        assert_ne!(v2_tok, file_token(&hh, in_tid.as_bytes()));
+        send_chunks_from(
+            &mut data_conn,
+            &v2_tok,
+            &in_tid,
+            in_bytes_srv.len() as u64,
+            0,
+            &in_bytes_srv,
+        )
+        .await
+        .unwrap();
+        drop(data_conn);
+
+        let done = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done.transfer_id, in_tid);
+        assert_eq!(done.sha256, in_sha_srv);
+
+        // 4. Advertise our real file listener port via CapsUpdate and verify phone outbound FileOffer uses file_key v2.
+        let caps_upd = tetherly_core::frame::CapsUpdate {
+            caps: vec![
+                "file".into(),
+                FILE_KEY_CAP.into(),
+                format!("fileport={srv_file_port}"),
+            ],
+            node_name: None,
+        };
+        sess.send_inner(caps_upd.to_frame().unwrap()).await.unwrap();
+        let _ = server_ready_out_tx.send(());
+
+        let out_offer = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_OFFER {
+                break FileOffer::from_payload(&f.payload).unwrap();
+            }
+        };
+        let out_key = out_offer
+            .decode_file_key()
+            .unwrap()
+            .expect("android client must embed 32-byte file_key for filekey=1 peer");
+        let out_tok = file_token_v2(&out_key, out_offer.transfer_id.as_bytes());
+        assert_ne!(out_tok, file_token(&hh, out_offer.transfer_id.as_bytes()));
+
+        let accept = FileDecision {
+            transfer_id: out_offer.transfer_id.clone(),
+            resume_from: None,
+            reverse_pull: false,
+        };
+        sess.send_inner(accept.accept_frame().unwrap())
+            .await
+            .unwrap();
+
+        let (mut out_conn, _) = tokio::time::timeout(SUBCHANNEL_WAIT, file_srv.accept())
+            .await
+            .expect("outbound file push timed out")
+            .unwrap();
+        let (hdr_tid, hdr_total, hdr_start) =
+            read_header_with_timeout(&mut out_conn, FILE_HEADER_TIMEOUT)
+                .await
+                .unwrap();
+        assert_eq!(hdr_tid, out_offer.transfer_id);
+        assert_eq!(hdr_total, out_bytes_srv.len() as u64);
+        assert_eq!(hdr_start, 0);
+        let mut received = Vec::new();
+        recv_chunks_to_sink(
+            &mut out_conn,
+            &mut received,
+            &out_tok,
+            &hdr_tid,
+            hdr_total,
+            0,
+            tetherly_core::FILE_MAX,
+            tetherly_core::IncrementalSha256::new(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, out_bytes_srv);
+        let out_done = FileDone {
+            transfer_id: hdr_tid,
+            sha256: hex_sha256(&received),
+        };
+        sess.send_inner(out_done.to_frame().unwrap()).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-filekey-e2e-{}-{port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_file_path = dir.join("send-v2.txt");
+    std::fs::write(&out_file_path, &out_bytes).unwrap();
+
+    let pair_permit = acquire_pair_permit().await;
+    let client = AndroidClient::load_or_create(dir.clone(), "android-filekey-test").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+
+    wait_connected(&handle, "filekey_v2").await;
+    drop(pair_permit);
+
+    tokio::time::timeout(SUBCHANNEL_WAIT, server_ready_out_rx)
+        .await
+        .expect("inbound v2 transfer timed out")
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("inbox").join("secret-v2.txt")).unwrap(),
+        in_bytes
+    );
+
+    // Give the client loop a brief moment to apply the updated fileport CapsUpdate.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let out_tid = handle
+        .send_file(&out_file_path, Some("send-v2.txt"))
+        .expect("send_file should queue");
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    loop {
+        let json = handle.file_transfers_json();
+        let items: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
+        if items
+            .iter()
+            .any(|t| t["transfer_id"] == out_tid && t["state"] == "completed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "outbound v2 transfer did not complete: {json}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = done_tx.send(());
+    handle.stop();
+    tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("filekey_v2 server timed out")
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

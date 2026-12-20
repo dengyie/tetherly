@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use tetherly_core::hello::encode_b64_32;
 use tetherly_core::{DeviceId, Hello};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Ed25519 identity + independent X25519 static key. Never reuse the Ed25519
 /// scalar as X25519.
@@ -86,8 +86,8 @@ impl Identity {
     }
 
     /// 64-byte layout: id_sk || n_sk. Caller stores this with user-only ACL.
-    pub fn to_bytes(&self) -> [u8; 64] {
-        let mut out = [0u8; 64];
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 64]> {
+        let mut out = Zeroizing::new([0u8; 64]);
         out[..32].copy_from_slice(&self.id_sk);
         out[32..].copy_from_slice(&self.n_sk);
         out
@@ -136,7 +136,7 @@ mod tests {
         let hello = id.hello("t", "linux", &["notify"]);
         hello.validate().unwrap();
         let bytes = id.to_bytes();
-        let restored = Identity::from_bytes(&bytes).unwrap();
+        let restored = Identity::from_bytes(&*bytes).unwrap();
         assert_eq!(id.device_id(), restored.device_id());
         assert_eq!(id.n_pk(), restored.n_pk());
     }

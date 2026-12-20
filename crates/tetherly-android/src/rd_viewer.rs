@@ -655,6 +655,7 @@ async fn run_viewer(
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(screen_caps),
     };
 
@@ -707,6 +708,7 @@ async fn run_viewer(
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "input".into(),
             input_units_cap(),

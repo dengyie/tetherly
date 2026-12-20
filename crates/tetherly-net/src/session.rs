@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::codec::{
-    read_len_prefixed, write_len_prefixed, BufferedTcpReader, SessionRead, TaggedReader, MAX_OUTER,
-    TAG_DATA, TAG_REKEY,
+    read_len_prefixed, write_len_prefixed, write_tagged, BufferedTcpReader, SessionRead,
+    TaggedReader, MAX_OUTER, TAG_DATA, TAG_REKEY,
 };
 use crate::error::NetError;
 use std::collections::VecDeque;
@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tetherly_core::dedup::TcpLimiter;
-use tetherly_core::frame::{decode_unix_ms, ping, pong, InnerFrame, TYPE_PING, TYPE_PONG};
+use tetherly_core::frame::{
+    decode_unix_ms, ping, pong, InnerFrame, IK_CONFIRM_CAP, TYPE_PING, TYPE_PONG,
+};
 use tetherly_core::hello::Hello;
 use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock, TrustStore};
 use tetherly_core::replay::ReplayGuard;
@@ -19,13 +21,17 @@ use tetherly_core::session::{
 };
 use tetherly_core::{CoreError, DeviceId};
 use tetherly_crypto::identity::Identity;
-use tetherly_crypto::noise::{prologue, NoiseHandshake, NoiseTransport};
+use tetherly_crypto::noise::{prologue, rekey_prologue, NoiseHandshake, NoiseTransport};
 use tetherly_crypto::pairbind::{decrypt_pairbind, encrypt_pairbind, PairBind, PairBindRole};
 use tetherly_crypto::spake::SpakeRole;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
+
+/// Process-global concurrency cap for Argon2id (64 MiB each) during pairing so
+/// unauthenticated connection floods cannot allocate unbounded `64 MiB * N` RAM.
+static ARGON2_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 pub const CONTROL_PORT: u16 = 45717;
 pub const FILE_PORT: u16 = 45718;
@@ -331,12 +337,25 @@ impl ActiveSession {
         Ok(Some(frame))
     }
 
+    /// Compute the prologue for an in-band `TAG_REKEY` handshake. When both
+    /// peers advertise [`IK_CONFIRM_CAP`], bind the rekey prologue to the active
+    /// transport's handshake hash so an initial or prior `m1` cannot be replayed
+    /// as a `TAG_REKEY`.
+    fn current_rekey_prologue(&self) -> Result<[u8; 32], NetError> {
+        let base = prologue(&self.rekey.local_hello, &self.rekey.remote_hello)?;
+        if supports_ik_confirm(&self.rekey.local_hello, &self.rekey.remote_hello) {
+            Ok(rekey_prologue(&base, self.transport.handshake_hash()))
+        } else {
+            Ok(base)
+        }
+    }
+
     /// Initiator: start an in-band rekey if one isn't already in flight and
     /// flush `m1` onto the wire. Cancellation-safe (`m1` stays in `outbox` and
     /// handshake state stays in `rekey_state`).
     async fn start_rekey_initiator(&mut self) -> Result<(), NetError> {
         if self.rekey_state.is_none() {
-            let p = prologue(&self.rekey.local_hello, &self.rekey.remote_hello)?;
+            let p = self.current_rekey_prologue()?;
             let mut hs =
                 NoiseHandshake::initiator(&self.rekey.identity, &self.rekey.remote_n_pk, &p)?;
             let m1 = hs.write_message(b"")?;
@@ -419,7 +438,7 @@ impl ActiveSession {
     /// the initial handshake — a replayed `Hello` must not let an attacker
     /// substitute their own static key mid-session.
     async fn accept_rekey_start(&mut self, m1: Vec<u8>) -> Result<(), NetError> {
-        let p = prologue(&self.rekey.local_hello, &self.rekey.remote_hello)?;
+        let p = self.current_rekey_prologue()?;
         let mut hs = NoiseHandshake::responder(&self.rekey.identity, &p)?;
         hs.read_message(&m1)?;
         match hs.remote_static() {
@@ -520,6 +539,11 @@ pub struct SessionConfig {
     /// `Some(["notify","clip","file"])` — a phone is not a desktop and must not
     /// claim input or screen.
     pub caps: Option<Vec<String>>,
+    /// True when this session arrived over a blind relay (synthetic peer IP
+    /// such as `127.254.0.1`). Relayed sessions isolate lockout to `by_peer` +
+    /// the global PIN fail cap (passing `None` for IP) and do not collide with
+    /// LAN per-IP `TcpLimiter` buckets.
+    pub is_relayed: bool,
 }
 
 impl Clone for SessionConfig {
@@ -539,6 +563,7 @@ impl Clone for SessionConfig {
             resume_only: self.resume_only,
             screen_only: self.screen_only,
             caps: self.caps.clone(),
+            is_relayed: self.is_relayed,
         }
     }
 }
@@ -551,11 +576,11 @@ impl SessionConfig {
             } else if self.screen_only {
                 // The screen channel is also resume_only; screen_only is the
                 // more specific one, so it wins the advertised cap.
-                vec!["screen"]
+                vec!["screen", IK_CONFIRM_CAP]
             } else if self.resume_only {
-                vec!["input"]
+                vec!["input", IK_CONFIRM_CAP]
             } else {
-                vec!["notify", "clip", "file", "input", "screen"]
+                vec!["notify", "clip", "file", "input", "screen", IK_CONFIRM_CAP]
             };
             self.identity.hello(&self.name, &self.platform, &caps)
         })
@@ -578,22 +603,23 @@ fn pair_role(we_initiate_noise: bool) -> PairBindRole {
     }
 }
 
+fn supports_ik_confirm(local_hello: &Hello, remote_hello: &Hello) -> bool {
+    local_hello.caps.iter().any(|c| c == IK_CONFIRM_CAP)
+        && remote_hello.caps.iter().any(|c| c == IK_CONFIRM_CAP)
+}
+
 pub async fn accept_session<S: SessionIo>(
     stream: S,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
 ) -> Result<ActiveSession, NetError> {
-    {
+    if !cfg.is_relayed {
         let mut lim = cfg.tcp_limiter.lock().expect("tcp limiter");
         if !lim.allow(peer_addr.ip(), cfg.now_ms()) {
             return Err(NetError::RateLimited);
         }
     }
-    with_timeout(
-        cfg.handshake_timeout,
-        handshake(stream, peer_addr, cfg, false),
-    )
-    .await
+    handshake(stream, peer_addr, cfg, false).await
 }
 
 pub async fn dial_session<S: SessionIo>(
@@ -601,18 +627,14 @@ pub async fn dial_session<S: SessionIo>(
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
 ) -> Result<ActiveSession, NetError> {
-    with_timeout(
-        cfg.handshake_timeout,
-        handshake(stream, peer_addr, cfg, true),
-    )
-    .await
+    handshake(stream, peer_addr, cfg, true).await
 }
 
-async fn with_timeout<F>(timeout: Duration, fut: F) -> Result<ActiveSession, NetError>
+async fn with_deadline<T, F>(deadline: tokio::time::Instant, fut: F) -> Result<T, NetError>
 where
-    F: std::future::Future<Output = Result<ActiveSession, NetError>>,
+    F: std::future::Future<Output = Result<T, NetError>>,
 {
-    match tokio::time::timeout(timeout, fut).await {
+    match tokio::time::timeout_at(deadline, fut).await {
         Ok(r) => r,
         Err(_) => Err(NetError::Timeout),
     }
@@ -640,15 +662,20 @@ async fn handshake<S: SessionIo>(
     cfg: &SessionConfig,
     we_initiate_noise: bool,
 ) -> Result<ActiveSession, NetError> {
+    let deadline = tokio::time::Instant::now() + cfg.handshake_timeout;
     let (reader, writer) = stream.into_session_parts();
     let mut reader = BufferedTcpReader::with_capacity(8192, reader);
     let mut writer = writer;
     let local_hello = cfg.hello();
-    let remote_bytes = write_then_read(
-        &mut reader,
-        &mut writer,
-        &local_hello.to_canonical_bytes()?,
-        we_initiate_noise,
+    let local_hello_bytes = local_hello.to_canonical_bytes()?;
+    let remote_bytes = with_deadline(
+        deadline,
+        write_then_read(
+            &mut reader,
+            &mut writer,
+            &local_hello_bytes,
+            we_initiate_noise,
+        ),
     )
     .await?;
     let remote_hello = match Hello::from_bytes(&remote_bytes) {
@@ -675,26 +702,52 @@ async fn handshake<S: SessionIo>(
             if cfg.resume_only {
                 return Err(NetError::InputRequiresTrust);
             }
-            pair_then_noise(
-                reader,
-                writer,
-                peer_addr,
-                cfg,
-                local_hello,
-                remote_hello,
-                we_initiate_noise,
+            // In unoptimized debug builds (such as parallel `cargo test --workspace`),
+            // Argon2id (64 MiB, t=3) is ~30-50x slower than release, so 30+ parallel
+            // pairing tests serialized by the 2-permit `ARGON2_SEMAPHORE` need more
+            // than 20s to drain. Release builds enforce the exact `deadline`, and
+            // tests setting a shorter custom timeout keep it unchanged.
+            let pair_deadline = {
+                #[cfg(debug_assertions)]
+                {
+                    if cfg.handshake_timeout >= HANDSHAKE_TIMEOUT {
+                        tokio::time::Instant::now()
+                            + cfg.handshake_timeout.max(Duration::from_secs(180))
+                    } else {
+                        deadline
+                    }
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    deadline
+                }
+            };
+            with_deadline(
+                pair_deadline,
+                pair_then_noise(
+                    reader,
+                    writer,
+                    peer_addr,
+                    cfg,
+                    local_hello,
+                    remote_hello,
+                    we_initiate_noise,
+                ),
             )
             .await
         }
         HelloDisposition::ResumeNoise => {
-            finish_noise(
-                reader,
-                writer,
-                peer_addr,
-                cfg,
-                local_hello,
-                remote_hello,
-                we_initiate_noise,
+            with_deadline(
+                deadline,
+                finish_noise(
+                    reader,
+                    writer,
+                    peer_addr,
+                    cfg,
+                    local_hello,
+                    remote_hello,
+                    we_initiate_noise,
+                ),
             )
             .await
         }
@@ -711,18 +764,19 @@ async fn pair_then_noise(
     we_initiate_noise: bool,
 ) -> Result<ActiveSession, NetError> {
     let now_ms = cfg.now_ms();
+    let lock_ip = (!cfg.is_relayed).then_some(peer_addr.ip());
     {
         let table = cfg.lockout.lock().expect("lock");
-        if table.check(Some(&remote_hello.device_id), Some(peer_addr.ip()), now_ms) {
+        if table.check(Some(&remote_hello.device_id), lock_ip, now_ms) {
             return Err(NetError::LockedOut);
         }
     }
     if now_ms.saturating_sub(cfg.pin_created_ms) > PIN_TTL.as_millis() as u64 {
         return Err(NetError::from(tetherly_crypto::CryptoError::PinExpired));
     }
-    let mut pin = cfg.pin.ok_or(NetError::WrongPin)?;
-    let pin_ascii = tetherly_core::pin::pin_ascii(&pin);
-    pin.zeroize();
+    let pin = Zeroizing::new(cfg.pin.ok_or(NetError::WrongPin)?);
+    let pin_ascii = Zeroizing::new(tetherly_core::pin::pin_ascii(&pin));
+    drop(pin);
 
     let local_id_pk = *cfg.identity.id_pk();
     let remote_keys = remote_hello.decode_keys()?;
@@ -741,20 +795,25 @@ async fn pair_then_noise(
     let we_are_alice = cfg.identity.device_id().as_str() <= remote_hello.device_id.as_str();
 
     // Argon2id (64 MiB, t=3) is intentionally expensive; run it off the async
-    // executor so pairing never stalls other tasks on this runtime thread.
+    // executor and bound concurrency globally so floods cannot OOM the host.
     let id_pk_left = local_id_pk;
     let id_pk_right = remote_keys.id_pk;
-    let pin_owned = pin_ascii;
-    let password = tokio::task::spawn_blocking(move || {
-        let mut p = pin_owned;
-        let out = tetherly_crypto::derive_pair_password(&p, &id_pk_left, &id_pk_right);
-        p.zeroize();
-        out
-    })
-    .await
-    .map_err(|_| NetError::PairingFailed)??;
+    let argon2_permit = ARGON2_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| NetError::PairingFailed)?;
+    let password = Zeroizing::new(
+        tokio::task::spawn_blocking(move || {
+            let _permit = argon2_permit;
+            let p = pin_ascii;
+            tetherly_crypto::derive_pair_password(&*p, &id_pk_left, &id_pk_right)
+        })
+        .await
+        .map_err(|_| NetError::PairingFailed)??,
+    );
 
-    let spake = SpakeRole::start_with_password(we_are_alice, password, &id_lo, &id_hi);
+    let spake = SpakeRole::start_with_password(we_are_alice, *password, &id_lo, &id_hi);
+    drop(password);
     let inbound = write_then_read(
         &mut reader,
         &mut writer,
@@ -762,27 +821,26 @@ async fn pair_then_noise(
         we_initiate_noise,
     )
     .await?;
-    let mut pair_key = match spake.finish(&inbound) {
+    let pair_key = Zeroizing::new(match spake.finish(&inbound) {
         Ok(k) => k,
         Err(_) => {
             fail_lock(cfg, &remote_hello.device_id, peer_addr);
             return Err(NetError::PairingFailed);
         }
-    };
+    });
 
     let role = pair_role(we_initiate_noise);
     let bind = PairBind::sign(&cfg.identity);
-    let ct = encrypt_pairbind(&pair_key, &bind, role)?;
+    let ct = encrypt_pairbind(&*pair_key, &bind, role)?;
     let peer_ct = write_then_read(&mut reader, &mut writer, &ct, we_initiate_noise).await?;
-    let peer_bind = match decrypt_pairbind(&pair_key, &peer_ct, role.peer()) {
+    let peer_bind = match decrypt_pairbind(&*pair_key, &peer_ct, role.peer()) {
         Ok(b) => b,
         Err(_) => {
-            pair_key.zeroize();
             fail_lock(cfg, &remote_hello.device_id, peer_addr);
             return Err(NetError::PairingFailed);
         }
     };
-    pair_key.zeroize();
+    drop(pair_key);
 
     if peer_bind.device_id != remote_hello.device_id
         || peer_bind.id_pk != remote_keys.id_pk
@@ -814,7 +872,7 @@ async fn pair_then_noise(
             }
             {
                 let mut table = cfg.lockout.lock().expect("lock");
-                table.success(Some(&remote_hello.device_id), Some(peer_addr.ip()));
+                table.success(Some(&remote_hello.device_id), lock_ip);
             }
             s.freshly_paired = true;
             debug!(peer = %remote_hello.device_id, "paired");
@@ -830,8 +888,9 @@ async fn pair_then_noise(
 }
 
 fn fail_lock(cfg: &SessionConfig, peer: &DeviceId, addr: SocketAddr) {
+    let lock_ip = (!cfg.is_relayed).then_some(addr.ip());
     let mut table = cfg.lockout.lock().expect("lock");
-    table.fail(Some(peer), Some(addr.ip()), cfg.now_ms());
+    table.fail(Some(peer), lock_ip, cfg.now_ms());
     warn!(fails = table.fails_for(peer), "pairing failure recorded");
 }
 
@@ -884,6 +943,29 @@ async fn finish_noise(
     };
     transport.set_started(unix_now());
 
+    // Noise IK responder key confirmation: without a 3rd flight, an attacker
+    // who replays a previously recorded `Hello_A || m1` passes responder IK
+    // processing (before transport encryption) and would evict A's session.
+    // When both peers advertise `ikconfirm=1`, the initiator proves possession
+    // of the fresh transport key by sending an AEAD-encrypted empty frame
+    // immediately after entering transport mode.
+    let mut tagged_reader = TaggedReader::new();
+    if supports_ik_confirm(&local_hello, &remote_hello) {
+        if we_initiate_noise {
+            let ct = transport.encrypt(b"")?;
+            write_tagged(&mut writer, TAG_DATA, &ct).await?;
+        } else {
+            let (tag, body) = tagged_reader.read_tagged(&mut reader).await?;
+            if tag != TAG_DATA {
+                return Err(NetError::Handshake);
+            }
+            let pt = transport.decrypt(&body)?;
+            if !pt.is_empty() {
+                return Err(NetError::Handshake);
+            }
+        }
+    }
+
     Ok(ActiveSession {
         peer_id: remote_hello.device_id.clone(),
         peer_hello: remote_hello.clone(),
@@ -891,7 +973,7 @@ async fn finish_noise(
         freshly_paired: false,
         reader,
         writer,
-        tagged_reader: TaggedReader::new(),
+        tagged_reader,
         transport,
         next_msg_id: 1,
         replay: ReplayGuard::default(),
@@ -941,6 +1023,7 @@ mod tests {
             resume_only: false,
             screen_only: false,
             caps: None,
+            is_relayed: false,
         }
     }
 
@@ -1165,5 +1248,202 @@ mod tests {
         assert_eq!(decode_unix_ms(&after.payload), Some(777));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ik_confirm_rejects_replayed_hello_and_m1() {
+        let mut server_cfg = test_cfg(0xa1, "server");
+        let client_cfg = test_cfg(0xa2, "client");
+        let server_hello = server_cfg.hello();
+        let client_hello = client_cfg.hello();
+        assert!(supports_ik_confirm(&server_hello, &client_hello));
+
+        // Pre-trust client on server so the resume Noise IK path runs.
+        {
+            let mut store = server_cfg.trust.lock().unwrap();
+            commit_trust(
+                &mut *store,
+                &client_hello,
+                SystemClock.unix_ms(),
+                "client".into(),
+            )
+            .unwrap();
+        }
+        server_cfg.pin = None;
+
+        // Build a legitimate recorded `Hello_A || m1` from A targeting server's static key.
+        let p = prologue(&client_hello, &server_hello).unwrap();
+        let mut recorded_hs =
+            NoiseHandshake::initiator(&client_cfg.identity, server_cfg.identity.n_pk(), &p)
+                .unwrap();
+        let recorded_m1 = recorded_hs.write_message(b"").unwrap();
+        let recorded_hello_bytes = client_hello.to_canonical_bytes().unwrap();
+
+        // Case 1: attacker replays `Hello_A || m1` and sends a forged TAG_DATA confirm frame.
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let sc = server_cfg.clone();
+        let l1 = listener.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, peer) = l1.accept().await.unwrap();
+            accept_session(stream, peer, &sc).await
+        });
+
+        let mut atk = TcpStream::connect(addr).await.unwrap();
+        write_len_prefixed(&mut atk, &recorded_hello_bytes)
+            .await
+            .unwrap();
+        let _server_hello_wire = read_len_prefixed(&mut atk).await.unwrap();
+        write_len_prefixed(&mut atk, &recorded_m1).await.unwrap();
+        let _server_m2 = read_len_prefixed(&mut atk).await.unwrap();
+        // Without A's private keys, attacker cannot produce valid AEAD tag over b"".
+        write_tagged(&mut atk, TAG_DATA, &[0xde; 16]).await.unwrap();
+
+        let err = match server_task.await.unwrap() {
+            Ok(_) => panic!("replayed Hello_A || m1 must be rejected by IK key confirmation"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, NetError::Crypto(_) | NetError::Handshake),
+            "expected crypto/handshake error on forged confirm, got {err:?}"
+        );
+
+        // Case 2: attacker replays `Hello_A || m1` and drops connection without sending confirm.
+        let sc2 = server_cfg.clone();
+        let server_task2 = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            accept_session(stream, peer, &sc2).await
+        });
+        let mut atk2 = TcpStream::connect(addr).await.unwrap();
+        write_len_prefixed(&mut atk2, &recorded_hello_bytes)
+            .await
+            .unwrap();
+        let _ = read_len_prefixed(&mut atk2).await.unwrap();
+        write_len_prefixed(&mut atk2, &recorded_m1).await.unwrap();
+        let _ = read_len_prefixed(&mut atk2).await.unwrap();
+        drop(atk2);
+
+        assert!(
+            server_task2.await.unwrap().is_err(),
+            "replayed Hello_A || m1 closing before key confirmation must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn rekey_with_ik_confirm_rejects_replayed_initial_m1() {
+        let mut server_cfg = test_cfg(0xb1, "server");
+        let client_cfg = test_cfg(0xb2, "client");
+        let server_hello = server_cfg.hello();
+        let client_hello = client_cfg.hello();
+        {
+            let mut store = server_cfg.trust.lock().unwrap();
+            commit_trust(
+                &mut *store,
+                &client_hello,
+                SystemClock.unix_ms(),
+                "client".into(),
+            )
+            .unwrap();
+        }
+        server_cfg.pin = None;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sc = server_cfg.clone();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let mut sess = accept_session(stream, peer, &sc).await.unwrap();
+            // Responder reads the replayed initial `m1` framed as `TAG_REKEY`.
+            sess.recv_inner().await
+        });
+
+        // Raw honest initiator performs initial IK + confirm, saving `m1`.
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut r, mut w) = stream.into_split();
+        write_len_prefixed(&mut w, &client_hello.to_canonical_bytes().unwrap())
+            .await
+            .unwrap();
+        let _srv_hello = read_len_prefixed(&mut r).await.unwrap();
+
+        let base_p = prologue(&client_hello, &server_hello).unwrap();
+        let mut hs =
+            NoiseHandshake::initiator(&client_cfg.identity, server_cfg.identity.n_pk(), &base_p)
+                .unwrap();
+        let initial_m1 = hs.write_message(b"").unwrap();
+        write_len_prefixed(&mut w, &initial_m1).await.unwrap();
+        let m2 = read_len_prefixed(&mut r).await.unwrap();
+        hs.read_message(&m2).unwrap();
+        let mut tr = hs.into_transport().unwrap();
+        // Send valid IK key confirmation.
+        let confirm_ct = tr.encrypt(b"").unwrap();
+        write_tagged(&mut w, TAG_DATA, &confirm_ct).await.unwrap();
+
+        // Now replay `initial_m1` (built with `base_p`, not `SHA256(base_p || hh)`) as `TAG_REKEY`.
+        write_tagged(&mut w, TAG_REKEY, &initial_m1).await.unwrap();
+
+        let err = server
+            .await
+            .unwrap()
+            .expect_err("responder must reject replayed initial m1 on TAG_REKEY");
+        assert!(
+            matches!(err, NetError::Crypto(_) | NetError::Handshake),
+            "expected crypto/handshake failure for unbound rekey prologue, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relayed_session_isolates_lockout_from_synthetic_ip_and_tcp_limiter() {
+        let mut host_cfg = test_cfg(0xc1, "host");
+        host_cfg.is_relayed = true;
+        let synth_addr: SocketAddr = "127.254.0.1:25000".parse().unwrap();
+
+        // Fail PIN 5 times as peer1 over relayed synthetic IP.
+        let peer1_id = Identity::from_secrets([0xc2; 32], [0xc3; 32]);
+        for _ in 0..tetherly_core::session::PIN_MAX_FAILS {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hc = host_cfg.clone();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                accept_session(stream, synth_addr, &hc).await
+            });
+            let mut p1_cfg = test_cfg(0xc2, "peer1");
+            p1_cfg.identity = peer1_id.clone();
+            p1_cfg.pin = Some(tetherly_core::pin::parse_pin("00000000").unwrap());
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let _ = dial_session(stream, addr, &p1_cfg).await;
+            let _ = srv.await.unwrap();
+        }
+
+        // peer1 is locked by DeviceId, NOT by synthetic IP 127.254.0.1.
+        {
+            let table = host_cfg.lockout.lock().unwrap();
+            assert!(table.check(Some(peer1_id.device_id()), None, host_cfg.now_ms()));
+            assert!(
+                !table.check(None, Some(synth_addr.ip()), host_cfg.now_ms()),
+                "relayed failures must not lock the shared synthetic IP 127.254.0.1"
+            );
+        }
+        // Relayed accept must not populate LAN TcpLimiter buckets.
+        assert_eq!(
+            host_cfg.tcp_limiter.lock().unwrap().len(),
+            0,
+            "is_relayed accept must not collide with LAN TcpLimiter buckets"
+        );
+
+        // A second distinct legitimate peer arriving on the same synthetic IP succeeds!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hc = host_cfg.clone();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_session(stream, synth_addr, &hc).await
+        });
+        let peer2_cfg = test_cfg(0xc4, "peer2");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let cli_sess = dial_session(stream, addr, &peer2_cfg).await.unwrap();
+        let srv_sess = srv.await.unwrap().unwrap();
+        assert_eq!(cli_sess.peer_id, *host_cfg.identity.device_id());
+        assert_eq!(srv_sess.peer_id, *peer2_cfg.identity.device_id());
     }
 }

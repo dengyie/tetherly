@@ -185,6 +185,7 @@ async fn unpaired_45720_refuses_pairing() {
         hello_override: None,
         resume_only: false,
         screen_only: true,
+        is_relayed: false,
         caps: None,
     };
     let err = match dial_session(stream, addr, &cfg).await {
@@ -1374,6 +1375,12 @@ async fn m6_8_reused_channel_second_session_streams_frames() {
         .await
         .expect("session 1 stop must succeed");
     wait_session_gone(&host, Duration::from_secs(3)).await;
+    let state_wait = std::time::Instant::now();
+    while host.screen_state() != ScreenState::Requested
+        && state_wait.elapsed() < Duration::from_secs(3)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     assert_eq!(
         host.screen_state(),
         ScreenState::Requested,
@@ -3464,6 +3471,7 @@ async fn pair_mobile_client_with_desktop(
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: Some(caps),
     };
     use tetherly_core::ports::Clock;
@@ -3542,6 +3550,7 @@ async fn m7_1_mobile_reverse_push_mirror_streams_h264_and_receives_control() {
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(vec![
             "screen".into(),
             "screencodecs=h264".into(),
@@ -3570,6 +3579,7 @@ async fn m7_1_mobile_reverse_push_mirror_streams_h264_and_receives_control() {
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "input".into(),
             tetherly_core::input_units_cap(),
@@ -3685,6 +3695,7 @@ async fn m7_2_unauthorized_reverse_screen_and_input_roles_rejected() {
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(vec![
             "screen".into(),
             tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
@@ -3717,6 +3728,7 @@ async fn m7_2_unauthorized_reverse_screen_and_input_roles_rejected() {
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "input".into(),
             tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
@@ -3800,6 +3812,7 @@ async fn m7_3_mobile_pull_mirror_from_desktop_initiates_reverse_attach() {
             hello_override: None,
             resume_only: true,
             screen_only: true,
+            is_relayed: false,
             caps: Some(vec![
                 "screen".into(),
                 "screencodecs=h264".into(),
@@ -3825,6 +3838,7 @@ async fn m7_3_mobile_pull_mirror_from_desktop_initiates_reverse_attach() {
             hello_override: None,
             resume_only: true,
             screen_only: false,
+            is_relayed: false,
             caps: Some(vec![
                 "input".into(),
                 tetherly_core::input_units_cap(),
@@ -4003,6 +4017,7 @@ async fn m7_5_v1_http_mobile_touch_device_action_and_pin_pair_uri() {
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(vec![
             "screen".into(),
             "screencodecs=h264".into(),
@@ -4030,6 +4045,7 @@ async fn m7_5_v1_http_mobile_touch_device_action_and_pin_pair_uri() {
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "input".into(),
             tetherly_core::input_units_cap(),
@@ -4214,6 +4230,7 @@ async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "notify".into(),
             "screen".into(),
@@ -4291,6 +4308,7 @@ async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(vec![
             "screen".into(),
             "screencodecs=h264".into(),
@@ -4323,6 +4341,7 @@ async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec![
             "input".into(),
             tetherly_core::input_units_cap(),
@@ -4464,6 +4483,7 @@ async fn m8_2_airplay_reopen_lifecycle_and_idr_cache() {
             hello_override: None,
             resume_only: false,
             screen_only: false,
+            is_relayed: false,
             caps: Some(vec![
                 "screen".into(),
                 "screencodecs=h264".into(),
@@ -4527,6 +4547,7 @@ async fn m8_2_airplay_reopen_lifecycle_and_idr_cache() {
                 hello_override: None,
                 resume_only: true,
                 screen_only: true,
+                is_relayed: false,
                 caps: Some(vec![
                     "screen".into(),
                     "screencodecs=h264".into(),
@@ -4865,6 +4886,7 @@ async fn m8_4_relay_reverse_file_transfer_desktop_to_mobile() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: Some(vec!["files".into()]),
     };
     let mut ctrl_sess = dial_session(ctrl_stream, ctrl_peer_addr, &ctrl_cfg)

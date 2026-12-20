@@ -54,7 +54,9 @@ impl Node {
         path_override: Option<tetherly_core::PathKind>,
         update_route: bool,
     ) -> Result<(), tetherly_net::NetError> {
-        let (cfg, used_pin) = self.session_config_snapshot_trust(false, None);
+        let (mut cfg, used_pin) = self.session_config_snapshot_trust(false, None);
+        cfg.is_relayed = path_override == Some(tetherly_core::PathKind::Relay)
+            || Self::is_relay_synth_addr(addr);
         let sess = match accept_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {

@@ -22,7 +22,7 @@ pub enum TransferStatus {
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IncomingTransfer {
     pub transfer_id: String,
     pub source: DeviceId,
@@ -36,6 +36,24 @@ pub struct IncomingTransfer {
     /// Chunk-aligned offset this transfer may resume from (if the receiver
     /// already holds a matching persisted partial). Set at offer time.
     pub resume_from: Option<u64>,
+    /// Secret 32-byte per-transfer file key carried inside the Noise-encrypted
+    /// `FileOffer` when negotiated via `FILE_KEY_CAP`. Redacted in `Debug`.
+    pub file_key: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for IncomingTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingTransfer")
+            .field("transfer_id", &self.transfer_id)
+            .field("source", &self.source)
+            .field("files", &self.files)
+            .field("status", &self.status)
+            .field("offered_ms", &self.offered_ms)
+            .field("accepted_ms", &self.accepted_ms)
+            .field("resume_from", &self.resume_from)
+            .field("file_key", &self.file_key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// A chunk-aligned progress marker for an interrupted incoming transfer, kept
@@ -149,6 +167,7 @@ impl FileHub {
         if !is_safe_transfer_id(&offer.transfer_id) || offer.files.is_empty() {
             return Err(CoreError::UnknownTransfer);
         }
+        let file_key = offer.decode_file_key()?;
         self.prune(now_ms);
         let mut files = Vec::with_capacity(offer.files.len());
         for f in offer.files {
@@ -189,6 +208,7 @@ impl FileHub {
                 existing.offered_ms = now_ms;
                 existing.accepted_ms = 0;
                 existing.resume_from = resume_from;
+                existing.file_key = file_key;
                 tracing::info!(
                     transfer = %existing.transfer_id,
                     "accepted transfer re-offered; starting a new attempt"
@@ -207,6 +227,7 @@ impl FileHub {
             offered_ms: now_ms,
             accepted_ms: 0,
             resume_from,
+            file_key,
         };
         self.incoming.insert(offer.transfer_id, t.clone());
         tracing::info!(
@@ -430,6 +451,7 @@ mod tests {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         }
     }
 
@@ -589,6 +611,7 @@ mod tests {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         assert_eq!(
             hub.offer(src, bad, 1).unwrap_err(),
@@ -609,6 +632,7 @@ mod tests {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         // One byte over the cap is refused; the cap itself is allowed.
         assert_eq!(
@@ -631,6 +655,7 @@ mod tests {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         assert!(hub
             .offer(src.clone(), sized_64g("tr_64g_ok", sixty_four_gib), 3)
@@ -660,6 +685,7 @@ mod tests {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         };
         hub.offer(src.clone(), sized("tr_1"), 1).unwrap();
         hub.accept("tr_1", 2).unwrap();

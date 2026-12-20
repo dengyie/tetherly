@@ -34,6 +34,7 @@ fn cfg(identity: Identity, name: &str, pin: Option<[u8; 8]>) -> SessionConfig {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     }
 }
@@ -138,6 +139,7 @@ async fn m0_3_paired_ping_and_reconnect_without_re_pair() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     };
     let server = tokio::spawn(async move {
@@ -171,6 +173,7 @@ async fn m0_3_paired_ping_and_reconnect_without_re_pair() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     };
     let peer2 = SessionConfig {
@@ -187,6 +190,7 @@ async fn m0_3_paired_ping_and_reconnect_without_re_pair() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     };
     let server = tokio::spawn(async move {
@@ -243,6 +247,7 @@ async fn trusted_hello_with_a_different_noise_static_is_rejected() {
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     };
 

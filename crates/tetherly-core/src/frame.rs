@@ -489,6 +489,15 @@ pub struct FileMeta {
 /// Peer capability: understands [`FileMeta::sha256_trailer`].
 pub const FILE_STREAM_CAP: &str = "filestream";
 
+/// Peer capability: carries a secret 32-byte per-transfer `file_key` inside the
+/// Noise-encrypted [`FileOffer`] and derives the file-channel key via
+/// `file_token_v2` instead of the public Noise transcript hash.
+pub const FILE_KEY_CAP: &str = "filekey=1";
+
+/// Peer capability: enforces post-handshake Noise IK initiator key confirmation
+/// and binds in-band `TAG_REKEY` prologues to the active transport handshake hash.
+pub const IK_CONFIRM_CAP: &str = "ikconfirm=1";
+
 /// The `sha256` of an offer whose digest travels as a trailer.
 pub const SHA256_TRAILER_PLACEHOLDER: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -496,10 +505,25 @@ pub const SHA256_TRAILER_PLACEHOLDER: &str =
 /// [`FileMeta::bundle`] for a tarred folder.
 pub const BUNDLE_DIR_TAR: &str = "dir-tar";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileOffer {
     pub transfer_id: String,
     pub files: Vec<FileMeta>,
+    /// Secret 32-byte per-transfer key encoded as 64 lowercase hex characters,
+    /// carried exclusively inside the Noise-encrypted `TYPE_FILE_OFFER` control
+    /// frame when the peer advertises [`FILE_KEY_CAP`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_key: Option<String>,
+}
+
+impl std::fmt::Debug for FileOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileOffer")
+            .field("transfer_id", &self.transfer_id)
+            .field("files", &self.files)
+            .field("file_key", &self.file_key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 impl FileOffer {
@@ -509,6 +533,36 @@ impl FileOffer {
 
     pub fn from_payload(payload: &[u8]) -> Result<Self, CoreError> {
         Ok(serde_json::from_slice(payload)?)
+    }
+
+    /// Decode and validate [`Self::file_key`]: `None` returns `Ok(None)`;
+    /// `Some(hex)` must be exactly 64 lowercase ASCII hex characters (32 bytes).
+    pub fn decode_file_key(&self) -> Result<Option<[u8; 32]>, CoreError> {
+        let Some(hex) = self.file_key.as_deref() else {
+            return Ok(None);
+        };
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return Err(CoreError::InvalidPayload(
+                "file_key must be 64 lowercase hex characters".into(),
+            ));
+        }
+        let hex_nibble = |b: u8| -> Result<u8, CoreError> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                _ => Err(CoreError::InvalidPayload(
+                    "file_key must be lowercase hex".into(),
+                )),
+            }
+        };
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = hex_nibble(bytes[i * 2])?;
+            let lo = hex_nibble(bytes[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Ok(Some(out))
     }
 }
 
@@ -832,5 +886,70 @@ mod tests {
         assert_eq!(nul_set.text.as_deref(), Some("ab"));
         assert_eq!(nul_set.hash, hex_sha256(b"ab"));
         assert_eq!(nul_frame, nul_set.to_frame().unwrap());
+    }
+
+    #[test]
+    fn file_offer_debug_redacts_file_key_and_validates_hex() {
+        let secret_bytes = [0xab_u8; 32];
+        let secret_hex = hex_lower(&secret_bytes);
+        let offer = FileOffer {
+            transfer_id: "tr_secret".into(),
+            files: vec![FileMeta {
+                name: "doc.pdf".into(),
+                size: 123,
+                sha256: "0".repeat(64),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+            file_key: Some(secret_hex.clone()),
+        };
+
+        let dbg = format!("{offer:?}");
+        assert!(
+            !dbg.contains(&secret_hex),
+            "Debug output must never leak file_key: {dbg}"
+        );
+        assert!(
+            dbg.contains("Some(\"[redacted]\")"),
+            "Debug output must redact file_key as Some(\"[redacted]\"): {dbg}"
+        );
+        assert_eq!(offer.decode_file_key().unwrap(), Some(secret_bytes));
+
+        // Roundtrip with file_key present.
+        let frame = offer.to_frame().unwrap();
+        let decoded = FileOffer::from_payload(&frame.payload).unwrap();
+        assert_eq!(decoded, offer);
+
+        // Legacy offer without file_key omits field on wire and decodes to None.
+        let legacy = FileOffer {
+            file_key: None,
+            ..offer.clone()
+        };
+        let legacy_frame = legacy.to_frame().unwrap();
+        let legacy_json = std::str::from_utf8(&legacy_frame.payload).unwrap();
+        assert!(
+            !legacy_json.contains("file_key"),
+            "None file_key must be omitted on wire: {legacy_json}"
+        );
+        assert_eq!(legacy.decode_file_key().unwrap(), None);
+        assert!(format!("{legacy:?}").contains("file_key: None"));
+
+        // Malformed file_key values must be rejected.
+        for bad in [
+            "".to_string(),
+            "ab".repeat(31),                  // too short
+            "ab".repeat(33),                  // too long
+            "AB".repeat(32),                  // uppercase rejected
+            format!("{}zz", "ab".repeat(31)), // non-hex
+        ] {
+            let malformed = FileOffer {
+                file_key: Some(bad.clone()),
+                ..offer.clone()
+            };
+            assert!(
+                malformed.decode_file_key().is_err(),
+                "expected decode_file_key error for {bad:?}"
+            );
+        }
     }
 }

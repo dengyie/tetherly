@@ -164,6 +164,29 @@ pub fn compress_tile_palette(
     }
 }
 
+/// Validate tile dimensions and compute `(total_pixels, target_len)` safely
+/// without overflowing 32-bit `usize` or permitting giant allocations.
+pub(super) fn validate_tile_decode_dims(
+    w: u16,
+    h: u16,
+    expected_len: usize,
+) -> Result<(usize, usize), CoreError> {
+    if w == 0 || h == 0 || w > SCREEN_TILE_MAX_SIZE || h > SCREEN_TILE_MAX_SIZE {
+        return Err(CoreError::ScreenFrame);
+    }
+    let total_pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or(CoreError::ScreenFrame)?;
+    let target_len = total_pixels.checked_mul(4).ok_or(CoreError::ScreenFrame)?;
+    if target_len > SCREEN_DECODED_BYTES_MAX {
+        return Err(CoreError::ScreenFrame);
+    }
+    if expected_len != 0 && target_len != expected_len {
+        return Err(CoreError::ScreenFrame);
+    }
+    Ok((total_pixels, target_len))
+}
+
 /// Decompresses an adaptive palette, bi-level bitmap or solid color tile back into raw 32-bit RGBA pixels (v2.33 / ADR-119).
 pub fn decompress_tile_palette(
     subcodec: u8,
@@ -172,16 +195,7 @@ pub fn decompress_tile_palette(
     h: u16,
     expected_len: usize,
 ) -> Result<Vec<u8>, CoreError> {
-    let total_pixels = (w as usize) * (h as usize);
-    let target_len = total_pixels * 4;
-    if target_len != expected_len && expected_len != 0 {
-        return Err(CoreError::ScreenFrame);
-    }
-    let actual_expected = if expected_len == 0 {
-        target_len
-    } else {
-        expected_len
-    };
+    let (total_pixels, actual_expected) = validate_tile_decode_dims(w, h, expected_len)?;
 
     match subcodec {
         TILE_SUBCODEC_SOLID => {
@@ -668,16 +682,7 @@ pub fn decompress_tile_predictive(
     expected_len: usize,
     codec: &dyn crate::ScreenCodec,
 ) -> Result<Vec<u8>, CoreError> {
-    let total_pixels = (w as usize) * (h as usize);
-    let target_len = total_pixels * 4;
-    if target_len != expected_len && expected_len != 0 {
-        return Err(CoreError::ScreenFrame);
-    }
-    let actual_expected = if expected_len == 0 {
-        target_len
-    } else {
-        expected_len
-    };
+    let (_total_pixels, actual_expected) = validate_tile_decode_dims(w, h, expected_len)?;
 
     if payload.len() < 3 || payload[0] != TILE_SUBCODEC_PREDICT_ZSTD {
         return Err(CoreError::ScreenFrame);
@@ -702,5 +707,57 @@ pub fn decompress_tile_predictive(
         Ok(out)
     } else {
         Ok(unfiltered)
+    }
+}
+
+#[cfg(test)]
+mod tile_bounds_tests {
+    use super::*;
+
+    struct PanicCodec;
+    impl crate::ScreenCodec for PanicCodec {
+        fn compress(&self, _raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+            panic!("must not be called")
+        }
+        fn decompress(
+            &self,
+            _compressed: &[u8],
+            _expected_len: usize,
+        ) -> Result<Vec<u8>, CoreError> {
+            panic!("must reject oversized tile before invoking codec")
+        }
+    }
+
+    #[test]
+    fn decompress_tile_palette_and_predictive_reject_hostile_65535_dims_without_alloc() {
+        let solid = [TILE_SUBCODEC_SOLID, 1, 2, 3, 4];
+        let bilevel = [TILE_SUBCODEC_BILEVEL, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa];
+        let palette = [TILE_SUBCODEC_PALETTE16, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x01];
+        let predictive = [TILE_SUBCODEC_PREDICT_ZSTD, 0, 0, 0x00];
+
+        for (w, h) in [
+            (u16::MAX, u16::MAX),
+            (SCREEN_TILE_MAX_SIZE + 1, 64),
+            (64, SCREEN_TILE_MAX_SIZE + 1),
+            (0, 64),
+            (64, 0),
+        ] {
+            assert_eq!(
+                decompress_tile_palette(TILE_SUBCODEC_SOLID, &solid, w, h, 0).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+            assert_eq!(
+                decompress_tile_palette(TILE_SUBCODEC_BILEVEL, &bilevel, w, h, 0).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+            assert_eq!(
+                decompress_tile_palette(TILE_SUBCODEC_PALETTE16, &palette, w, h, 0).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+            assert_eq!(
+                decompress_tile_predictive(&predictive, w, h, 0, &PanicCodec).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+        }
     }
 }

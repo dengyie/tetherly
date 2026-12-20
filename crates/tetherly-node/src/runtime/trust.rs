@@ -122,6 +122,19 @@ impl Node {
 
     pub(super) fn session_config_inner(&self, resume_only: bool) -> SessionConfig {
         let pin = *self.shared.pin.lock().expect("pin");
+        let caps = if resume_only {
+            None
+        } else {
+            Some(vec![
+                "notify".into(),
+                "clip".into(),
+                "file".into(),
+                "input".into(),
+                "screen".into(),
+                tetherly_core::FILE_KEY_CAP.into(),
+                tetherly_core::IK_CONFIRM_CAP.into(),
+            ])
+        };
         SessionConfig {
             identity: self.shared.identity.clone(),
             name: self.name(),
@@ -136,7 +149,8 @@ impl Node {
             hello_override: None,
             resume_only,
             screen_only: false,
-            caps: None,
+            is_relayed: false,
+            caps,
         }
     }
 
@@ -165,6 +179,19 @@ impl Node {
         let trusted_peers = self.shared.trust.lock().expect("trust").all();
         let mut trust_snapshot = tetherly_core::MemoryTrustStore::default();
         trust_snapshot.load(trusted_peers);
+        let caps = if resume_only {
+            None
+        } else {
+            Some(vec![
+                "notify".into(),
+                "clip".into(),
+                "file".into(),
+                "input".into(),
+                "screen".into(),
+                tetherly_core::FILE_KEY_CAP.into(),
+                tetherly_core::IK_CONFIRM_CAP.into(),
+            ])
+        };
         let cfg = SessionConfig {
             identity: self.shared.identity.clone(),
             name: self.name(),
@@ -179,7 +206,8 @@ impl Node {
             hello_override: None,
             resume_only,
             screen_only: false,
-            caps: None,
+            is_relayed: false,
+            caps,
         };
         (cfg, used_shared_pin)
     }
