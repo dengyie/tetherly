@@ -24,6 +24,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
@@ -807,6 +808,7 @@ class ProjectionService : Service() {
     }
 
     companion object {
+        private const val TAG = "TetherlyProjection"
         private const val CHANNEL_ID = "tetherly_projection"
         private const val NOTIF_ID = 2
         private const val ACTION_STOP = "app.tetherly.ACTION_STOP_PROJECTION"
@@ -849,7 +851,19 @@ class ProjectionService : Service() {
             pullSessionId: String = "",
             mutePhoneSpeaker: Boolean = true,
             screenOffOnMirror: Boolean = false,
-        ) {
+        ): Boolean {
+            if (!FgsStartGuardPolicy.canStartForegroundService(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    isUiForeground = ForegroundKeep.isUiForeground(),
+                    isServiceAlreadyRunning = _isRunning.value,
+                    hasMediaProjectionConsent = resultCode == Activity.RESULT_OK,
+                )
+            ) {
+                Log.w(TAG, "Refusing background ProjectionService.start() without eligible foreground state")
+                _isRunning.value = false
+                _statusText.value = "前台服务启动受限，请回到应用前台重试"
+                return false
+            }
             stopRequested.set(false)
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
@@ -863,10 +877,18 @@ class ProjectionService : Service() {
                 putExtra(EXTRA_VIRTUAL_DISPLAY, false)
                 putExtra(EXTRA_SCREEN_OFF, screenOffOnMirror)
             }
-            if (Build.VERSION.SDK_INT >= 26) {
-                ctx.startForegroundService(intent)
-            } else {
-                ctx.startService(intent)
+            return try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "ProjectionService.start() failed: ${t.javaClass.simpleName}: ${t.message}")
+                _isRunning.value = false
+                _statusText.value = "前台服务启动失败: ${t.message ?: t.javaClass.simpleName}"
+                false
             }
         }
 
@@ -879,7 +901,19 @@ class ProjectionService : Service() {
             pullSessionId: String = "",
             launchPackage: String = "",
             orientation: String = Prefs.DEFAULT_ORIENTATION,
-        ) {
+        ): Boolean {
+            if (!FgsStartGuardPolicy.canStartForegroundService(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    isUiForeground = ForegroundKeep.isUiForeground(),
+                    isServiceAlreadyRunning = _isRunning.value,
+                    hasMediaProjectionConsent = false,
+                )
+            ) {
+                Log.w(TAG, "Refusing background ProjectionService.startVirtualDisplay() while UI is not foreground")
+                _isRunning.value = false
+                _statusText.value = "后台受限，请回到应用前台再启动虚拟副屏"
+                return false
+            }
             stopRequested.set(false)
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_MAX_LONG_SIDE, maxLongSide)
@@ -891,10 +925,18 @@ class ProjectionService : Service() {
                 putExtra(EXTRA_VIRTUAL_PACKAGE, launchPackage)
                 putExtra(EXTRA_VIRTUAL_ORIENTATION, Prefs.normalizeVirtualOrientation(orientation))
             }
-            if (Build.VERSION.SDK_INT >= 26) {
-                ctx.startForegroundService(intent)
-            } else {
-                ctx.startService(intent)
+            return try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "ProjectionService.startVirtualDisplay() failed: ${t.javaClass.simpleName}: ${t.message}")
+                _isRunning.value = false
+                _statusText.value = "前台服务启动失败: ${t.message ?: t.javaClass.simpleName}"
+                false
             }
         }
 

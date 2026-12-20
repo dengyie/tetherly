@@ -109,7 +109,9 @@ public struct VideoDisplayView: UIViewRepresentable {
         private var running = false
         private var runToken: UInt64 = 0
         private var currentSessionNonce: UInt64 = 0
-        private var activeObserver: NSObjectProtocol?
+        private var lastStartedSessionNonce: UInt64?
+        private var lifecycleGate = VideoDisplayLifecycleGate()
+        private var lifecycleObservers: [NSObjectProtocol] = []
 
         private var lastGeneration: UInt64 = 0
         private var lastWidth: UInt32 = 0
@@ -133,7 +135,7 @@ public struct VideoDisplayView: UIViewRepresentable {
         }
 
         deinit {
-            removeActiveObserver()
+            removeLifecycleObservers()
         }
 
         var isRunning: Bool {
@@ -158,28 +160,35 @@ public struct VideoDisplayView: UIViewRepresentable {
                 stateLock.unlock()
                 return
             }
+            let resumingSameSession = (lastStartedSessionNonce == sessionNonce)
             running = true
             currentSessionNonce = sessionNonce
+            lastStartedSessionNonce = sessionNonce
             runToken &+= 1
             let expectedToken = runToken
-            let needsObserver = (activeObserver == nil)
+            lifecycleGate.start()
+            let needsObservers = lifecycleObservers.isEmpty
             stateLock.unlock()
 
-            if Thread.isMainThread {
-                mainAwaitingIDR = true
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isRunning(token: expectedToken) else { return }
-                    self.mainAwaitingIDR = true
+            let prepareMain: () -> Void = { [weak self] in
+                guard let self, self.isRunning(token: expectedToken) else { return }
+                self.mainAwaitingIDR = true
+                if resumingSameSession {
+                    self.flushLayerOnMain()
                 }
             }
+            if Thread.isMainThread {
+                prepareMain()
+            } else {
+                DispatchQueue.main.async(execute: prepareMain)
+            }
 
-            if needsObserver {
-                installActiveObserver()
+            if needsObservers {
+                installLifecycleObservers()
             }
 
             decodeQueue.async { [weak self] in
-                self?.decodeLoop(expectedToken: expectedToken)
+                self?.decodeLoop(expectedToken: expectedToken, requestInitialKeyframe: resumingSameSession)
             }
         }
 
@@ -193,9 +202,10 @@ public struct VideoDisplayView: UIViewRepresentable {
             let wasRunning = running
             running = false
             runToken &+= 1
+            lifecycleGate.stop()
             stateLock.unlock()
 
-            removeActiveObserver()
+            removeLifecycleObservers()
 
             if wasRunning {
                 flushDisplayLayer(expectedToken: nil)
@@ -211,38 +221,90 @@ public struct VideoDisplayView: UIViewRepresentable {
             return running && runToken == expectedToken
         }
 
-        private func installActiveObserver() {
-            let obs = NotificationCenter.default.addObserver(
+        private func canEnqueueVideo(token expectedToken: UInt64) -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return running && runToken == expectedToken && lifecycleGate.canEnqueueVideo
+        }
+
+        private func installLifecycleObservers() {
+            let center = NotificationCenter.default
+            let resignObs = center.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleEnterBackground()
+            }
+            let backgroundObs = center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleEnterBackground()
+            }
+            let activeObs = center.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
                 self?.handleDidBecomeActive()
             }
+            let newObservers = [resignObs, backgroundObs, activeObs]
 
             stateLock.lock()
             if !running {
                 stateLock.unlock()
-                NotificationCenter.default.removeObserver(obs)
+                for obs in newObservers {
+                    center.removeObserver(obs)
+                }
                 return
             }
-            let old = activeObserver
-            activeObserver = obs
+            let old = lifecycleObservers
+            lifecycleObservers = newObservers
             stateLock.unlock()
 
-            if let old {
-                NotificationCenter.default.removeObserver(old)
+            for obs in old {
+                center.removeObserver(obs)
             }
         }
 
-        private func removeActiveObserver() {
+        private func removeLifecycleObservers() {
             stateLock.lock()
-            let old = activeObserver
-            activeObserver = nil
+            let old = lifecycleObservers
+            lifecycleObservers = []
             stateLock.unlock()
 
-            if let old {
-                NotificationCenter.default.removeObserver(old)
+            let center = NotificationCenter.default
+            for obs in old {
+                center.removeObserver(obs)
+            }
+        }
+
+        private func flushLayerOnMain() {
+            guard let layer = displayView?.displayLayer else { return }
+            if #available(iOS 17.0, *) {
+                layer.sampleBufferRenderer.flush()
+            } else {
+                layer.flush()
+            }
+        }
+
+        private func handleEnterBackground() {
+            stateLock.lock()
+            let active = running
+            let expectedToken = runToken
+            let transitioned = active ? lifecycleGate.pauseForBackground() : false
+            stateLock.unlock()
+            guard active else { return }
+
+            mainAwaitingIDR = true
+            if transitioned {
+                flushLayerOnMain()
+                decodeQueue.async { [weak self] in
+                    guard let self, self.isRunning(token: expectedToken) else { return }
+                    self.awaitingIDR = true
+                }
             }
         }
 
@@ -250,46 +312,62 @@ public struct VideoDisplayView: UIViewRepresentable {
             stateLock.lock()
             let active = running
             let expectedToken = runToken
+            let resumedFromBackground = active ? lifecycleGate.resumeFromBackground() : false
             stateLock.unlock()
             guard active else { return }
 
+            var needsFlush = resumedFromBackground
             if let layer = displayView?.displayLayer {
                 if #available(iOS 17.0, *) {
                     let renderer = layer.sampleBufferRenderer
                     if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-                        mainAwaitingIDR = true
-                        renderer.flush()
+                        needsFlush = true
                     }
                 } else {
                     if layer.status == .failed || layer.requiresFlushToResumeDecoding {
-                        mainAwaitingIDR = true
-                        layer.flush()
+                        needsFlush = true
                     }
                 }
             }
-            decodeQueue.async { [weak self] in
-                guard let self, self.isRunning(token: expectedToken) else { return }
-                self.awaitingIDR = true
-                if self.telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
-                    TetherlyBridge.requestKeyframe()
+            if needsFlush {
+                mainAwaitingIDR = true
+                flushLayerOnMain()
+            }
+            if needsFlush || resumedFromBackground {
+                decodeQueue.async { [weak self] in
+                    guard let self, self.isRunning(token: expectedToken) else { return }
+                    self.awaitingIDR = true
+                    if self.telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
+                        TetherlyBridge.requestKeyframe()
+                    }
                 }
             }
         }
 
-        private func decodeLoop(expectedToken: UInt64) {
+        private func decodeLoop(expectedToken: UInt64, requestInitialKeyframe: Bool) {
             resetDecoderState(flushLayer: false, expectedToken: expectedToken)
             publishTelemetry(
                 telemetry.snapshot(nowMs: Self.nowMs()),
                 force: true,
                 expectedToken: expectedToken
             )
+            if requestInitialKeyframe && canEnqueueVideo(token: expectedToken) {
+                if telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
+                    TetherlyBridge.requestKeyframe()
+                }
+            }
 
             while isRunning(token: expectedToken) {
+                if !canEnqueueVideo(token: expectedToken) {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
                 let frame = TetherlyBridge.pollH264Frame(
                     afterGen: lastGeneration,
                     timeoutMs: 33
                 )
                 guard isRunning(token: expectedToken) else { break }
+                guard canEnqueueVideo(token: expectedToken) else { continue }
 
                 let nowMs = Self.nowMs()
                 guard let frame else {
@@ -530,7 +608,7 @@ public struct VideoDisplayView: UIViewRepresentable {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self,
-                      self.isRunning(token: expectedToken),
+                      self.canEnqueueVideo(token: expectedToken),
                       let layer = self.displayView?.displayLayer else {
                     return
                 }

@@ -40,6 +40,7 @@ class TetherlyApp : Application() {
             ForegroundKeep.setUiVisibility(
                 uiForeground = visibilityPolicy.isUiForeground,
                 mainForeground = visibilityPolicy.isMainForeground,
+                ctx = applicationContext,
             )
         }
     }

@@ -391,6 +391,7 @@ private fun TetherlyMainScreen(
     }
     var activeAttachedHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var hostActionBusy by remember { mutableStateOf(false) }
+    val disconnectEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     var hostBeingEdited by remember { mutableStateOf<SavedHost?>(null) }
     var hostPendingRemove by remember { mutableStateOf<SavedHost?>(null) }
     var showAppPickerDialog by rememberSaveable { mutableStateOf(false) }
@@ -556,6 +557,7 @@ private fun TetherlyMainScreen(
     fun disconnectSession() {
         if (hostActionBusy) return
         hostActionBusy = true
+        disconnectEpoch.incrementAndGet()
         scope.launch {
             try {
                 invalidatePendingPullMirror("disconnected")
@@ -566,7 +568,7 @@ private fun TetherlyMainScreen(
                 if (NativeBridge.rdState() != 0) {
                     withContext(Dispatchers.IO) { NativeBridge.rdStop() }
                 }
-                withContext(Dispatchers.IO) { session.stop() }
+                withContext(Dispatchers.IO) { ForegroundKeep.stop(context.applicationContext) }
                 activeAttachedHostId = null
                 connState = session.state()
                 activeAddr = ""
@@ -744,7 +746,7 @@ private fun TetherlyMainScreen(
                 }
                 is PendingProjectionDecision.StartPush -> {
                     if (data != null) {
-                        ProjectionService.start(
+                        val started = ProjectionService.start(
                             ctx = context,
                             resultCode = result.resultCode,
                             data = data,
@@ -756,13 +758,15 @@ private fun TetherlyMainScreen(
                             mutePhoneSpeaker = mutePhoneOnMirror,
                             screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
                         )
-                        snackbarHostState.showSnackbar("已开始屏幕投屏")
+                        snackbarHostState.showSnackbar(
+                            if (started) "已开始屏幕投屏" else ProjectionService.statusText.value,
+                        )
                     }
                 }
                 is PendingProjectionDecision.StartPull -> {
                     if (data != null) {
                         PullMirrorTracker.markRejectedOrSuperseded(decision.pullSessionId)
-                        ProjectionService.start(
+                        val started = ProjectionService.start(
                             ctx = context,
                             resultCode = result.resultCode,
                             data = data,
@@ -774,7 +778,9 @@ private fun TetherlyMainScreen(
                             mutePhoneSpeaker = mutePhoneOnMirror,
                             screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
                         )
-                        snackbarHostState.showSnackbar("已开始屏幕投屏")
+                        snackbarHostState.showSnackbar(
+                            if (started) "已开始屏幕投屏" else ProjectionService.statusText.value,
+                        )
                     }
                 }
             }
@@ -836,7 +842,7 @@ private fun TetherlyMainScreen(
                 if (pullSessionId.isNotEmpty()) {
                     PullMirrorTracker.markRejectedOrSuperseded(pullSessionId)
                 }
-                ProjectionService.startVirtualDisplay(
+                val started = ProjectionService.startVirtualDisplay(
                     ctx = context,
                     maxLongSide = selectedResolution.maxLongSide,
                     fps = selectedMirrorFps,
@@ -846,7 +852,15 @@ private fun TetherlyMainScreen(
                     launchPackage = proVirtualDisplayPackage.trim(),
                     orientation = proVirtualDisplayOrientation,
                 )
-                scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏（无内部音频）") }
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        if (started) {
+                            "已启动 Pro 独立虚拟副屏投屏（无内部音频）"
+                        } else {
+                            ProjectionService.statusText.value
+                        },
+                    )
+                }
                 return
             }
             VirtualDisplayLaunchMode.FALLBACK_STANDARD -> {
@@ -1173,7 +1187,9 @@ private fun TetherlyMainScreen(
             activeHostId = activeAttachedHostId,
             allHosts = savedHosts,
         )
+        var autoStartAttemptedThisConnect = false
         while (isActive) {
+            val epochBeforePoll = disconnectEpoch.get()
             val pendingProtectedSnapshot = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
             val poll = withContext(Dispatchers.IO) {
                 val st = session.state()
@@ -1202,6 +1218,11 @@ private fun TetherlyMainScreen(
                     fileTransfers = transfers,
                     parity = parity,
                 )
+            }
+            if (disconnectEpoch.get() != epochBeforePoll) {
+                autoStartAttemptedThisConnect = false
+                delay(1_000L)
+                continue
             }
             if (poll.state != connState) {
                 if (poll.state == 3) {
@@ -1239,6 +1260,23 @@ private fun TetherlyMainScreen(
             activeAddr = poll.addr
             routeKind = poll.route
             deviceId = poll.deviceId
+            if (poll.state != 2) {
+                autoStartAttemptedThisConnect = false
+            } else if (ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = isForeground,
+                    connState = poll.state,
+                    serviceState = ForegroundKeep.state,
+                    hostActionBusy = hostActionBusy,
+                    retryFailedAllowed = !autoStartAttemptedThisConnect,
+                )
+            ) {
+                autoStartAttemptedThisConnect = true
+                withContext(Dispatchers.IO) {
+                    if (disconnectEpoch.get() == epochBeforePoll && !hostActionBusy) {
+                        ForegroundKeep.startIfSessionConnected(context.applicationContext)
+                    }
+                }
+            }
             if (poll.state == 2 && prefs.pin.isNotEmpty()) {
                 prefs.pin = ""
             }

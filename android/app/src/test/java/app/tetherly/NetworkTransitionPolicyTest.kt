@@ -136,17 +136,17 @@ class NetworkTransitionPolicyTest {
         assertFalse(
             policy.onCapabilitiesChanged(
                 networkHandle = 100L,
-                transports = setOf(NetworkCapabilities.TRANSPORT_WIFI),
+                transports = setOf(NetworkCapabilities.TRANSPORT_CELLULAR),
                 nowMs = 1_010L,
             ),
         )
 
-        // First meaningful transport change fires.
+        // First meaningful transport change on cellular fires.
         assertTrue(
             policy.onCapabilitiesChanged(
                 networkHandle = 100L,
                 transports = setOf(
-                    NetworkCapabilities.TRANSPORT_WIFI,
+                    NetworkCapabilities.TRANSPORT_CELLULAR,
                     NetworkCapabilities.TRANSPORT_VPN,
                 ),
                 nowMs = 2_000L,
@@ -156,7 +156,7 @@ class NetworkTransitionPolicyTest {
         assertFalse(
             policy.onCapabilitiesChanged(
                 networkHandle = 100L,
-                transports = setOf(NetworkCapabilities.TRANSPORT_WIFI),
+                transports = setOf(NetworkCapabilities.TRANSPORT_CELLULAR),
                 nowMs = 2_100L,
             ),
         )
@@ -165,7 +165,7 @@ class NetworkTransitionPolicyTest {
             policy.onCapabilitiesChanged(
                 networkHandle = 100L,
                 transports = setOf(
-                    NetworkCapabilities.TRANSPORT_WIFI,
+                    NetworkCapabilities.TRANSPORT_CELLULAR,
                     NetworkCapabilities.TRANSPORT_VPN,
                 ),
                 nowMs = 2_300L,
@@ -180,6 +180,76 @@ class NetworkTransitionPolicyTest {
                 networkHandle = 500L,
                 transports = setOf(NetworkCapabilities.TRANSPORT_CELLULAR),
                 nowMs = 3_010L,
+            ),
+        )
+    }
+
+    @Test
+    fun vpnToggleOnUnchangedWifiOrEthernetDoesNotTriggerNetworkReset() {
+        val policy = NetworkTransitionPolicy(minIntervalMs = 250L)
+        val lanLink = "wlan0|192.168.1.42/24"
+
+        assertFalse(policy.onAvailable(100L, nowMs = 1_000L))
+        assertFalse(
+            policy.onCapabilitiesChanged(
+                networkHandle = 100L,
+                transports = setOf(NetworkCapabilities.TRANSPORT_WIFI),
+                nowMs = 1_010L,
+                linkIdentity = lanLink,
+            ),
+        )
+
+        // Enabling VPN overlay on unchanged Wi-Fi handle & link must NOT tear down LAN mirroring.
+        assertFalse(
+            policy.onCapabilitiesChanged(
+                networkHandle = 100L,
+                transports = setOf(
+                    NetworkCapabilities.TRANSPORT_WIFI,
+                    NetworkCapabilities.TRANSPORT_VPN,
+                ),
+                nowMs = 2_000L,
+                linkIdentity = lanLink,
+            ),
+        )
+        // Disabling VPN overlay on unchanged Wi-Fi handle & link also stays quiet.
+        assertFalse(
+            policy.onCapabilitiesChanged(
+                networkHandle = 100L,
+                transports = setOf(NetworkCapabilities.TRANSPORT_WIFI),
+                nowMs = 3_000L,
+                linkIdentity = lanLink,
+            ),
+        )
+
+        // Same stability guarantee for Ethernet LAN.
+        assertTrue(policy.onAvailable(200L, nowMs = 4_000L))
+        assertFalse(
+            policy.onCapabilitiesChanged(
+                networkHandle = 200L,
+                transports = setOf(NetworkCapabilities.TRANSPORT_ETHERNET),
+                nowMs = 4_010L,
+                linkIdentity = "eth0|10.0.0.15/24",
+            ),
+        )
+        assertFalse(
+            policy.onCapabilitiesChanged(
+                networkHandle = 200L,
+                transports = setOf(
+                    NetworkCapabilities.TRANSPORT_ETHERNET,
+                    NetworkCapabilities.TRANSPORT_VPN,
+                ),
+                nowMs = 5_000L,
+                linkIdentity = "eth0|10.0.0.15/24",
+            ),
+        )
+
+        // Genuine link IP/interface change alongside VPN toggle DOES emit a network reset.
+        assertTrue(
+            policy.onCapabilitiesChanged(
+                networkHandle = 200L,
+                transports = setOf(NetworkCapabilities.TRANSPORT_ETHERNET),
+                nowMs = 6_000L,
+                linkIdentity = "eth0|10.0.99.15/24",
             ),
         )
     }

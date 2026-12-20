@@ -27,12 +27,14 @@ internal class NetworkTransitionPolicy(
     private var initialized: Boolean = false
     private var activeNetworkHandle: Long? = null
     private var activeTransports: Set<Int>? = null
+    private var activeLinkIdentity: String? = null
     private var lastNotifyMs: Long = -1L
 
     fun reset(initiallyOffline: Boolean = false) {
         initialized = initiallyOffline
         activeNetworkHandle = null
         activeTransports = null
+        activeLinkIdentity = null
         lastNotifyMs = -1L
     }
 
@@ -41,6 +43,7 @@ internal class NetworkTransitionPolicy(
             initialized = true
             activeNetworkHandle = networkHandle
             activeTransports = null
+            activeLinkIdentity = null
             return false
         }
         val prevHandle = activeNetworkHandle
@@ -50,6 +53,7 @@ internal class NetworkTransitionPolicy(
         val recoveringFromOffline = prevHandle == null
         activeNetworkHandle = networkHandle
         activeTransports = null
+        activeLinkIdentity = null
         if (!recoveringFromOffline && isWithinDebounce(nowMs)) {
             return false
         }
@@ -61,23 +65,27 @@ internal class NetworkTransitionPolicy(
         networkHandle: Long,
         transports: Set<Int>,
         nowMs: Long? = null,
+        linkIdentity: String? = null,
     ): Boolean {
         if (!initialized) {
             initialized = true
             activeNetworkHandle = networkHandle
             activeTransports = transports.toSet()
+            activeLinkIdentity = linkIdentity
             return false
         }
         val prevHandle = activeNetworkHandle
         if (prevHandle == null) {
             activeNetworkHandle = networkHandle
             activeTransports = transports.toSet()
+            activeLinkIdentity = linkIdentity
             recordNotified(nowMs)
             return true
         }
         if (prevHandle != networkHandle) {
             activeNetworkHandle = networkHandle
             activeTransports = transports.toSet()
+            activeLinkIdentity = linkIdentity
             if (isWithinDebounce(nowMs)) {
                 return false
             }
@@ -88,12 +96,30 @@ internal class NetworkTransitionPolicy(
         if (prevTransports == null) {
             // First capabilities report for this handle after onAvailable; establish baseline.
             activeTransports = transports.toSet()
+            activeLinkIdentity = linkIdentity
             return false
         }
-        if (prevTransports == transports) {
+        val prevLink = activeLinkIdentity
+        val linkChanged = prevLink != null && linkIdentity != null && prevLink != linkIdentity
+        if (prevTransports == transports && !linkChanged) {
+            if (prevLink == null && linkIdentity != null) {
+                activeLinkIdentity = linkIdentity
+            }
+            return false
+        }
+        if (!linkChanged && isBenignLanVpnToggle(prevTransports, transports)) {
+            // Purely adding/removing TRANSPORT_VPN on an unchanged WIFI/ETHERNET handle and
+            // link identity must not emit a destructive network reset that tears down LAN mirroring.
+            activeTransports = transports.toSet()
+            if (linkIdentity != null) {
+                activeLinkIdentity = linkIdentity
+            }
             return false
         }
         activeTransports = transports.toSet()
+        if (linkIdentity != null) {
+            activeLinkIdentity = linkIdentity
+        }
         if (isWithinDebounce(nowMs)) {
             return false
         }
@@ -106,6 +132,7 @@ internal class NetworkTransitionPolicy(
             initialized = true
             activeNetworkHandle = null
             activeTransports = null
+            activeLinkIdentity = null
             return false
         }
         if (activeNetworkHandle != networkHandle) {
@@ -119,6 +146,7 @@ internal class NetworkTransitionPolicy(
             initialized = true
             activeNetworkHandle = null
             activeTransports = null
+            activeLinkIdentity = null
             return false
         }
         if (activeNetworkHandle == null) {
@@ -127,9 +155,21 @@ internal class NetworkTransitionPolicy(
         return transitionOffline(nowMs)
     }
 
+    private fun isBenignLanVpnToggle(
+        prevTransports: Set<Int>,
+        nextTransports: Set<Int>,
+    ): Boolean {
+        val prevBase = prevTransports - NetworkCapabilities.TRANSPORT_VPN
+        val nextBase = nextTransports - NetworkCapabilities.TRANSPORT_VPN
+        if (prevBase != nextBase) return false
+        return NetworkCapabilities.TRANSPORT_WIFI in prevBase ||
+            NetworkCapabilities.TRANSPORT_ETHERNET in prevBase
+    }
+
     private fun transitionOffline(nowMs: Long?): Boolean {
         activeNetworkHandle = null
         activeTransports = null
+        activeLinkIdentity = null
         if (isWithinDebounce(nowMs)) {
             return false
         }
@@ -197,12 +237,14 @@ internal class NetworkTransitionMonitor(
                     return
                 }
                 val transports = extractTransports(networkCapabilities)
+                val linkIdentity = extractLinkIdentity(cm, network)
                 val shouldNotify = synchronized(lock) {
                     if (!registered) return
                     policy.onCapabilitiesChanged(
                         networkHandle = network.networkHandle,
                         transports = transports,
                         nowMs = SystemClock.elapsedRealtime(),
+                        linkIdentity = linkIdentity,
                     )
                 }
                 if (shouldNotify) {
@@ -301,6 +343,25 @@ internal class NetworkTransitionMonitor(
                 out.add(NetworkCapabilities.TRANSPORT_USB)
             }
             return out
+        }
+
+        internal fun extractLinkIdentity(cm: ConnectivityManager, network: Network): String? {
+            val lp = try {
+                cm.getLinkProperties(network)
+            } catch (_: Throwable) {
+                null
+            } ?: return null
+            val iface = lp.interfaceName?.trim().orEmpty()
+            val addrs = lp.linkAddresses
+                .mapNotNull { la ->
+                    val addr = la.address ?: return@mapNotNull null
+                    if (addr.isLoopbackAddress) return@mapNotNull null
+                    "${addr.hostAddress}/${la.prefixLength}"
+                }
+                .sorted()
+                .joinToString(",")
+            if (iface.isEmpty() && addrs.isEmpty()) return null
+            return "$iface|$addrs"
         }
     }
 }

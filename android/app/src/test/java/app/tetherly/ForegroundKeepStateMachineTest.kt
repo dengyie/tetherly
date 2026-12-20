@@ -119,4 +119,155 @@ class ForegroundKeepStateMachineTest {
         assertTrue(ForegroundNotificationPolicy.shouldPollAlertsInService(policy.isMainForeground))
         assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(policy.isMainForeground))
     }
+
+    @Test
+    fun autoStartPolicyStartsOnlyInForegroundWhenConnectedAndServiceInactive() {
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = false,
+                connState = 2,
+                serviceState = ForegroundKeepState.STOPPED,
+            ),
+        )
+        for (state in listOf(0, 1, 3)) {
+            assertFalse(
+                ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = true,
+                    connState = state,
+                    serviceState = ForegroundKeepState.STOPPED,
+                ),
+            )
+        }
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.STARTING,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.RUNNING,
+            ),
+        )
+        for (inactive in listOf(
+            ForegroundKeepState.STOPPED,
+            ForegroundKeepState.TIMED_OUT,
+        )) {
+            assertTrue(
+                ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                    isUiForeground = true,
+                    connState = 2,
+                    serviceState = inactive,
+                ),
+            )
+        }
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.RESTART_PENDING,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.STOPPED,
+                hostActionBusy = true,
+            ),
+        )
+        assertTrue(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = true,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = ForegroundKeepState.FAILED,
+                retryFailedAllowed = false,
+            ),
+        )
+    }
+
+    @Test
+    fun android15TimeoutDefersRestartUntilForegroundResumeAndBlocksExplicitDisconnectRace() {
+        val machine = ForegroundKeepStateMachine()
+        assertTrue(machine.markStarting())
+        assertTrue(machine.markCreated())
+        assertTrue(machine.markRunning())
+
+        // Android 15 dataSync 6h timeout fires in background.
+        assertTrue(machine.markTimedOut())
+        assertEquals(ForegroundKeepState.TIMED_OUT, machine.state)
+
+        // Never schedule a background restart while !uiForeground.
+        assertFalse(ForegroundTimeoutRecoveryPolicy.shouldScheduleBackgroundRestartAfterTimeout(uiForeground = false))
+        assertFalse(
+            ForegroundTimeoutRecoveryPolicy.shouldRestartOnUiVisible(
+                uiForeground = false,
+                serviceState = machine.state,
+                stopRequested = false,
+            ),
+        )
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = false,
+                connState = 2,
+                serviceState = machine.state,
+            ),
+        )
+        // NotifyListener rebind in background must not call startForegroundService().
+        assertFalse(ForegroundTimeoutRecoveryPolicy.shouldStartFromNotifyListener(uiForeground = false))
+        assertTrue(ForegroundTimeoutRecoveryPolicy.shouldStartFromNotifyListener(uiForeground = true))
+
+        // Returning to foreground triggers restart when not explicitly stopped.
+        assertTrue(
+            ForegroundTimeoutRecoveryPolicy.shouldRestartOnUiVisible(
+                uiForeground = true,
+                serviceState = machine.state,
+                stopRequested = false,
+            ),
+        )
+        assertTrue(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = machine.state,
+            ),
+        )
+
+        // Explicit disconnect cancels timeout recovery even if UI becomes visible.
+        assertFalse(
+            ForegroundTimeoutRecoveryPolicy.shouldRestartOnUiVisible(
+                uiForeground = true,
+                serviceState = machine.state,
+                stopRequested = true,
+            ),
+        )
+        machine.markStopped()
+        assertFalse(
+            ForegroundTimeoutRecoveryPolicy.shouldRestartOnUiVisible(
+                uiForeground = true,
+                serviceState = machine.state,
+                stopRequested = false,
+            ),
+        )
+        // During an active disconnect (hostActionBusy = true), activity auto-start is blocked.
+        assertFalse(
+            ForegroundKeepAutoStartPolicy.shouldStartFromActivity(
+                isUiForeground = true,
+                connState = 2,
+                serviceState = machine.state,
+                hostActionBusy = true,
+            ),
+        )
+    }
 }

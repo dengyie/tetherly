@@ -50,10 +50,17 @@ class NotifyListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        // ForegroundKeep owns the native session lifecycle, including the
-        // Android 15 timeout recovery path. Starting it here avoids a second
-        // attach that could replace the service-owned session.
-        ForegroundKeep.start(this)
+        // Always ensure the native session is started so notification forwarding
+        // survives NMS rebinds, but never call startForegroundService() while
+        // backgrounded (Android 12-16 throws ForegroundServiceStartNotAllowedException).
+        // ForegroundKeepAutoStartPolicy starts the FGS cleanly once the UI is foregrounded.
+        TetherlyApp.instance.session.ensureStarted()
+        if (ForegroundTimeoutRecoveryPolicy.shouldStartFromNotifyListener(
+                uiForeground = ForegroundKeep.isUiForeground(),
+            )
+        ) {
+            ForegroundKeep.start(this)
+        }
         listenerConnected = true
         scheduleDrain()
     }

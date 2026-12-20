@@ -41,6 +41,7 @@ private let trackpadSensitivityPresets: [(label: String, value: Double)] = [
 public struct RemoteDesktopView: View {
     @ObservedObject public var bridge: TetherlyBridge
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var orientationController = OrientationController.shared
     @StateObject private var trackpad = TrackpadController()
@@ -118,7 +119,7 @@ public struct RemoteDesktopView: View {
             // Video (zoomed/panned) + Unscaled Touch Trackpad Surface
             ZStack {
                 VideoDisplayView(
-                    isActive: isStreamSessionActive,
+                    isActive: isStreamSessionActive && scenePhase == .active,
                     sessionNonce: rdSessionNonce,
                     onVideoSizeChanged: { w, h in
                         videoWidth = w

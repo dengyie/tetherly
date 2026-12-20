@@ -1,6 +1,8 @@
 package app.tetherly
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiveDragLeavePlanTest {
@@ -25,6 +27,38 @@ class LiveDragLeavePlanTest {
         assertEquals(
             LiveDragLeavePlan.NONE,
             planLiveDragLeave(hasLiveStroke = false, gestureInFlight = true),
+        )
+    }
+
+    @Test
+    fun wheelIsDeferredWhileLiveDragOrGestureQueueIsActive() {
+        assertFalse(
+            shouldDeferWheelGesture(
+                gestureInFlight = false,
+                hasLiveDragStroke = false,
+                hasQueuedGestures = false,
+            ),
+        )
+        assertTrue(
+            shouldDeferWheelGesture(
+                gestureInFlight = false,
+                hasLiveDragStroke = true,
+                hasQueuedGestures = false,
+            ),
+        )
+        assertTrue(
+            shouldDeferWheelGesture(
+                gestureInFlight = true,
+                hasLiveDragStroke = false,
+                hasQueuedGestures = false,
+            ),
+        )
+        assertTrue(
+            shouldDeferWheelGesture(
+                gestureInFlight = false,
+                hasLiveDragStroke = false,
+                hasQueuedGestures = true,
+            ),
         )
     }
 }

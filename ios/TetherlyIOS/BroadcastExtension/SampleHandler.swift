@@ -41,6 +41,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let defaultScratchBufferBytes = 256 * 1024
     private static let maxScratchBufferBytes = 512 * 1024
     private static let socketUnreachableTimeoutNs: UInt64 = 6_000_000_000
+    private static let connectStableGraceNs: UInt64 = 2_000_000_000
     private static let maxPendingAudioSamples = 4
 
     private enum VTRotationKind {
@@ -107,6 +108,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private var readSource: DispatchSourceRead?
     private var lastConnectAttemptNs: UInt64 = 0
     private var firstConnectFailureNs: UInt64 = 0
+    private var socketConnectedAtNs: UInt64 = 0
     private var reconnectCheckScheduled = false
     private var directiveBuf = [UInt8](repeating: 0, count: 5)
     private var directiveBufLen = 0
@@ -144,6 +146,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             self.lastEncodedFrameNs = 0
             self.lastConnectAttemptNs = 0
             self.firstConnectFailureNs = 0
+            self.socketStateLock.lock()
+            self.socketConnectedAtNs = 0
+            self.socketStateLock.unlock()
             self.reconnectCheckScheduled = false
             self.clearCachedIdr()
             _ = self.ensureSocketConnected()
@@ -253,6 +258,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         guard currentSocketFd() >= 0 else { return }
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        markConnectionStableIfEligible(nowNs: nowNs)
         if !forceNextKeyframe,
            minFrameIntervalNs > 0,
            lastEncodedFrameNs > 0,
@@ -1192,7 +1198,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             Darwin.close(fd)
         }
         socketStateLock.lock()
-        firstConnectFailureNs = 0
+        socketConnectedAtNs = nowNs
         reconnectCheckScheduled = false
         socketFd = fd
         directiveBufLen = 0
@@ -1200,6 +1206,19 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         socketStateLock.unlock()
         src.resume()
         return true
+    }
+
+    private func markConnectionStableIfEligible(nowNs: UInt64) {
+        socketStateLock.lock()
+        let connectedAt = socketConnectedAtNs
+        socketStateLock.unlock()
+        guard firstConnectFailureNs != 0,
+              connectedAt > 0,
+              nowNs >= connectedAt,
+              (nowNs - connectedAt) >= Self.connectStableGraceNs else {
+            return
+        }
+        firstConnectFailureNs = 0
     }
 
     private func recordConnectFailureAndAbortIfTimedOut(nowNs: UInt64, reason: String) {
@@ -1269,10 +1288,12 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                     applyDirective(cmd: cmd, arg: arg)
                 }
             } else if n == 0 {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
                 Self.logger.warning("Broadcast socket closed unexpectedly (EOF)")
+                markConnectionStableIfEligible(nowNs: nowNs)
                 closeSocket(expectedFd: fd)
                 recordConnectFailureAndAbortIfTimedOut(
-                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    nowNs: nowNs,
                     reason: "主应用投屏连接已断开，屏幕广播已自动停止"
                 )
                 return
@@ -1280,10 +1301,12 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                 if errno == EINTR { continue }
                 if errno == EAGAIN || errno == EWOULDBLOCK { break }
                 let errCode = errno
+                let nowNs = DispatchTime.now().uptimeNanoseconds
                 Self.logger.warning("Broadcast socket recv error: \(errCode)")
+                markConnectionStableIfEligible(nowNs: nowNs)
                 closeSocket(expectedFd: fd)
                 recordConnectFailureAndAbortIfTimedOut(
-                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    nowNs: nowNs,
                     reason: "主应用投屏通道异常断开，屏幕广播已自动停止"
                 )
                 return
@@ -1362,7 +1385,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         withUnsafeBytes(of: &hLE) { framePacketScratch.append(contentsOf: $0) }
         framePacketScratch.append(annexB)
 
-        sendAll(framePacketScratch)
+        if sendAll(framePacketScratch) {
+            markConnectionStableIfEligible(nowNs: DispatchTime.now().uptimeNanoseconds)
+        }
     }
 
     private func writeAudioPacket(
@@ -1393,12 +1418,13 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         sendAll(audioPacketScratch)
     }
 
-    private func sendAll(_ packet: Data) {
+    @discardableResult
+    private func sendAll(_ packet: Data) -> Bool {
         socketWriteLock.lock()
         let fd = currentSocketFd()
         guard fd >= 0 else {
             socketWriteLock.unlock()
-            return
+            return false
         }
 
         let total = packet.count
@@ -1422,13 +1448,24 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         if !ok {
             encodeQueue.async { [weak self] in
                 guard let self else { return }
+                if self.currentSocketFd() == fd {
+                    self.pollDirectives()
+                }
+                self.busyLock.lock()
+                let stopping = self.isStopping
+                self.busyLock.unlock()
+                guard !stopping else { return }
+                guard self.currentSocketFd() == fd else { return }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                self.markConnectionStableIfEligible(nowNs: nowNs)
                 self.closeSocket(expectedFd: fd)
                 self.recordConnectFailureAndAbortIfTimedOut(
-                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    nowNs: nowNs,
                     reason: "主应用投屏通道发送失败，屏幕广播已自动停止"
                 )
             }
         }
+        return ok
     }
 
     private func closeSocket(expectedFd: Int32? = nil) {
@@ -1441,6 +1478,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         let src = readSource
         readSource = nil
         socketFd = -1
+        socketConnectedAtNs = 0
         socketStateLock.unlock()
 
         // Wake any blocked send on another queue before draining socketWriteLock and closing fd.

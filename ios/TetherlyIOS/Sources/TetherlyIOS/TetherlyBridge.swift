@@ -5,8 +5,11 @@ import CTetherlyMobile
 import Darwin
 import Foundation
 import Network
+import os.log
 @_exported import TetherlyIOSCore
 import UIKit
+
+private let tetherlyStorageLogger = Logger(subsystem: "app.tetherly.ios", category: "Storage")
 
 public enum TetherlyConnectionState: Int32, Sendable {
     case idle = 0
@@ -566,8 +569,16 @@ public final class TetherlyBridge: ObservableObject {
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
             .posixPermissions: NSNumber(value: Int16(0o700))
         ]
-        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: dirAttrs)
-        try? fm.createDirectory(at: inboxDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        do {
+            try fm.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        } catch {
+            tetherlyStorageLogger.error("Failed to create data directory: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
+            try fm.createDirectory(at: inboxDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        } catch {
+            tetherlyStorageLogger.error("Failed to create inbox directory: \(error.localizedDescription, privacy: .public)")
+        }
         Self.applyStorageProtection(to: dataDir, isDirectory: true)
         Self.applyStorageProtection(to: inboxDir, isDirectory: true)
         Self.migrateLegacyDataIfNeeded(to: dataDir, inboxDir: inboxDir)
@@ -627,11 +638,23 @@ public final class TetherlyBridge: ObservableObject {
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
             .posixPermissions: NSNumber(value: Int16(isDirectory ? 0o700 : 0o600))
         ]
-        try? FileManager.default.setAttributes(attrs, ofItemAtPath: targetURL.path)
+        do {
+            try FileManager.default.setAttributes(attrs, ofItemAtPath: targetURL.path)
+        } catch {
+            tetherlyStorageLogger.error(
+                "Failed to apply file protection attributes to \(targetURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+        }
 
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
-        try? targetURL.setResourceValues(resourceValues)
+        do {
+            try targetURL.setResourceValues(resourceValues)
+        } catch {
+            tetherlyStorageLogger.error(
+                "Failed to exclude \(targetURL.lastPathComponent, privacy: .public) from backup: \(error.localizedDescription, privacy: .public)"
+            )
+        }
     }
 
     private nonisolated static func protectSensitiveStateFiles(in dataDir: URL) {
@@ -2242,6 +2265,7 @@ private final class MirrorSocketServer: @unchecked Sendable {
             if fd >= 0 {
                 let cmdBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
                 _ = self.writeExact(fd: fd, bytes: cmdBytes, nonBlocking: true)
+                Darwin.shutdown(fd, SHUT_WR)
             }
             self.clientFdLock.unlock()
         }
@@ -2447,9 +2471,11 @@ private final class MirrorSocketServer: @unchecked Sendable {
                     }
                     let stopBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
                     _ = writeExact(fd: clientFd, bytes: stopBytes, nonBlocking: true)
+                    gracefulStopClient(clientFd, wakePipeFd: wakePipeFd)
                     break
                 }
                 if forwardPendingDirectives(to: clientFd) {
+                    gracefulStopClient(clientFd, wakePipeFd: wakePipeFd)
                     break
                 }
             }
@@ -2485,6 +2511,7 @@ private final class MirrorSocketServer: @unchecked Sendable {
 
             // Drain any complete packets currently buffered in the socket.
             var clientClosedOrErrored = false
+            var sentStopDirective = false
             drainLoop: while isRunning() {
                 switch phase {
                 case .header(let offset):
@@ -2557,6 +2584,7 @@ private final class MirrorSocketServer: @unchecked Sendable {
                             audioFrames: &audioFrames
                         )
                         if shouldStopClient {
+                            sentStopDirective = true
                             clientClosedOrErrored = true
                             break drainLoop
                         }
@@ -2574,8 +2602,57 @@ private final class MirrorSocketServer: @unchecked Sendable {
                 }
             }
 
+            if sentStopDirective {
+                gracefulStopClient(clientFd, wakePipeFd: wakePipeFd)
+            }
             if clientClosedOrErrored {
                 break
+            }
+        }
+    }
+
+    /// Half-closes the write side after transmitting a 5-byte `.stop` directive and waits briefly
+    /// (up to 200 ms) for `SampleHandler` to read the directive and close its end, avoiding an
+    /// `EPIPE` / `ECONNRESET` race on immediate `Darwin.close(clientFd)`.
+    private func gracefulStopClient(_ clientFd: Int32, wakePipeFd: Int32) {
+        Darwin.shutdown(clientFd, SHUT_WR)
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ 200_000_000
+        var drainBuf = [UInt8](repeating: 0, count: 1024)
+        while isRunning() {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs {
+                break
+            }
+            let remainingMs = Int32(max(1, (deadlineNs - nowNs) / 1_000_000))
+            var pollFds = [
+                pollfd(fd: clientFd, events: Int16(truncatingIfNeeded: POLLIN), revents: 0),
+                pollfd(fd: wakePipeFd, events: Int16(truncatingIfNeeded: POLLIN), revents: 0)
+            ]
+            let res = pollFds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), remainingMs)
+            }
+            if res <= 0 {
+                if res < 0 && errno == EINTR { continue }
+                break
+            }
+            if pollFds[1].revents != 0 {
+                break
+            }
+            let revents = Int32(pollFds[0].revents)
+            if (revents & (POLLERR | POLLNVAL | POLLHUP)) != 0 {
+                break
+            }
+            if (revents & POLLIN) != 0 {
+                let n = drainBuf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.recv(clientFd, base, raw.count, MSG_DONTWAIT)
+                }
+                if n == 0 {
+                    break
+                }
+                if n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK {
+                    break
+                }
             }
         }
     }

@@ -46,6 +46,8 @@ class NodeSession(ctx: Context) {
         }
     }
 
+    private val lifecycleLock = Any()
+
     @Volatile
     private var started: Boolean = false
 
@@ -81,33 +83,41 @@ class NodeSession(ctx: Context) {
      * listener/foreground path use this idempotent form instead.
      */
     fun ensureStarted() {
-        if (started) return
-        start()
+        synchronized(lifecycleLock) {
+            if (started) return
+            start()
+        }
     }
 
     fun start() {
-        if (!NativeBridge.ensureLoaded()) return
-        val autoHost = listHosts().firstOrNull { it.autoConnect }
-        if (autoHost != null) {
-            attachHost(autoHost, prefs.pin)
-            return
+        synchronized(lifecycleLock) {
+            if (!NativeBridge.ensureLoaded()) return
+            val autoHost = listHosts().firstOrNull { it.autoConnect }
+            if (autoHost != null) {
+                attachHost(autoHost, prefs.pin)
+                return
+            }
+            val addr = NativeBridge.splitAddr(prefs.desktopAddr) ?: return
+            // attach() replaces any previous session internally (the old handle is
+            // stopped). device_id is stable across restarts.
+            onAttachResult(
+                NativeBridge.attach(dataDir.absolutePath, addr.first, addr.second, prefs.pin),
+            )
         }
-        val addr = NativeBridge.splitAddr(prefs.desktopAddr) ?: return
-        // attach() replaces any previous session internally (the old handle is
-        // stopped). device_id is stable across restarts.
-        onAttachResult(
-            NativeBridge.attach(dataDir.absolutePath, addr.first, addr.second, prefs.pin),
-        )
     }
 
     fun attachHost(host: SavedHost, pin: String = ""): String {
-        if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
-        return onAttachResult(NativeBridge.attachHost(dataDir.absolutePath, host, pin))
+        synchronized(lifecycleLock) {
+            if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
+            return onAttachResult(NativeBridge.attachHost(dataDir.absolutePath, host, pin))
+        }
     }
 
     fun startMulti(addrs: List<String>, port: Int, pin: String): String {
-        if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
-        return onAttachResult(NativeBridge.attachMulti(dataDir.absolutePath, addrs, port, pin))
+        synchronized(lifecycleLock) {
+            if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
+            return onAttachResult(NativeBridge.attachMulti(dataDir.absolutePath, addrs, port, pin))
+        }
     }
 
     private fun onAttachResult(err: String): String {
@@ -334,17 +344,19 @@ class NodeSession(ctx: Context) {
     }
 
     fun stop() {
-        started = false
-        clipboardSyncGuard.reset()
-        networkMonitor.stop()
-        NativeBridge.stop()
-        publishInboundSnapshot(inboundCoordinator.resetTransientState())
-        ForegroundKeep.stopLocate(app, null)
-        val leftover = outboundStagedCache.clearAll()
-        outboundStagedPaths.clear()
-        if (leftover.isNotEmpty()) {
-            ioScope.launch {
-                ShareIntentPolicy.deleteOutboundFiles(app.cacheDir, leftover)
+        synchronized(lifecycleLock) {
+            started = false
+            clipboardSyncGuard.reset()
+            networkMonitor.stop()
+            NativeBridge.stop()
+            publishInboundSnapshot(inboundCoordinator.resetTransientState())
+            ForegroundKeep.stopLocate(app, null)
+            val leftover = outboundStagedCache.clearAll()
+            outboundStagedPaths.clear()
+            if (leftover.isNotEmpty()) {
+                ioScope.launch {
+                    ShareIntentPolicy.deleteOutboundFiles(app.cacheDir, leftover)
+                }
             }
         }
     }

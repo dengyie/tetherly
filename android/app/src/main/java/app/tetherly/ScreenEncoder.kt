@@ -139,6 +139,14 @@ class ScreenEncoder(
 
                 directiveJob = scope.launch {
                     while (isActive && running) {
+                        if (virtualDisplayMode && !ProEngineManager.isReady()) {
+                            Log.w(TAG, "Pro engine became unavailable during virtual display capture; terminating")
+                            val shouldStop = synchronized(encoderLock) { running }
+                            if (shouldStop) {
+                                onStopped()
+                            }
+                            break
+                        }
                         when (mirrorWatchdog.onMirrorState(NativeBridge.mirrorState())) {
                             MirrorWatchdogAction.STREAMING_STARTED -> onStreamingStarted()
                             MirrorWatchdogAction.STOP_MIRROR -> {
@@ -161,6 +169,7 @@ class ScreenEncoder(
 
                 if (allowControl) {
                     inputJob = scope.launch {
+                        var wasHandledByPro = false
                         while (isActive && running) {
                             val cmds = NativeBridge.mirrorTakeInputs()
                             if (cmds.isNotEmpty()) {
@@ -178,16 +187,27 @@ class ScreenEncoder(
                                         screenWidth = targetW,
                                         screenHeight = targetH,
                                     )
-                                if (!handledByPro && !virtualDisplayMode) {
-                                    if (TetherlyInputService.isRunning.value) {
-                                        TetherlyInputService.dispatch(cmds)
-                                    } else {
-                                        val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
-                                            appContext,
-                                            cmds,
-                                        )
-                                        if (neededA11y) {
-                                            onAccessibilityRequired()
+                                if (handledByPro) {
+                                    if (!wasHandledByPro && !virtualDisplayMode && TetherlyInputService.isRunning.value) {
+                                        try {
+                                            TetherlyInputService.dispatch(listOf(RemoteInputCmd.Leave))
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                    wasHandledByPro = true
+                                } else {
+                                    wasHandledByPro = false
+                                    if (!virtualDisplayMode) {
+                                        if (TetherlyInputService.isRunning.value) {
+                                            TetherlyInputService.dispatch(cmds)
+                                        } else {
+                                            val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
+                                                appContext,
+                                                cmds,
+                                            )
+                                            if (neededA11y) {
+                                                onAccessibilityRequired()
+                                            }
                                         }
                                     }
                                 }

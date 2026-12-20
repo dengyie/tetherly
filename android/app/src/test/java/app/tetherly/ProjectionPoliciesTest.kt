@@ -81,6 +81,82 @@ class ProjectionPoliciesTest {
     }
 
     @Test
+    fun fgsFallbackRetriesWithoutMicrophoneOnApi34IllegalStateException() {
+        val attempts = mutableListOf<Int>()
+        val res = FgsFallbackPolicy.executeStart(
+            sdkInt = 35,
+            virtualDisplayMode = false,
+            hasRecordAudio = true,
+        ) { fgsTypes ->
+            attempts += fgsTypes
+            if ((fgsTypes and FgsFallbackPolicy.TYPE_MICROPHONE) != 0) {
+                throw IllegalStateException("ForegroundServiceStartNotAllowedException: microphone blocked")
+            }
+        }
+
+        assertTrue(res.started)
+        assertTrue(res.microphoneFallbackTriggered)
+        assertFalse(res.effectiveHasRecordAudio)
+        assertEquals(
+            listOf(
+                FgsFallbackPolicy.TYPE_MEDIA_PROJECTION or FgsFallbackPolicy.TYPE_MICROPHONE,
+                FgsFallbackPolicy.TYPE_MEDIA_PROJECTION,
+            ),
+            attempts,
+        )
+        assertEquals(FgsFallbackPolicy.TYPE_MEDIA_PROJECTION, res.effectiveFgsTypes)
+    }
+
+    @Test
+    fun fgsStartGuardBlocksBackgroundVirtualDisplayOnApi31Plus() {
+        // Android 12-16 background start without consent or running FGS must be blocked.
+        assertFalse(
+            FgsStartGuardPolicy.canStartForegroundService(
+                sdkInt = 35,
+                isUiForeground = false,
+                isServiceAlreadyRunning = false,
+                hasMediaProjectionConsent = false,
+            ),
+        )
+        // Foreground UI start is allowed.
+        assertTrue(
+            FgsStartGuardPolicy.canStartForegroundService(
+                sdkInt = 35,
+                isUiForeground = true,
+                isServiceAlreadyRunning = false,
+                hasMediaProjectionConsent = false,
+            ),
+        )
+        // MediaProjection consent result grants temporary FGS start eligibility before onResume.
+        assertTrue(
+            FgsStartGuardPolicy.canStartForegroundService(
+                sdkInt = 35,
+                isUiForeground = false,
+                isServiceAlreadyRunning = false,
+                hasMediaProjectionConsent = true,
+            ),
+        )
+        // Already-running FGS update is allowed.
+        assertTrue(
+            FgsStartGuardPolicy.canStartForegroundService(
+                sdkInt = 35,
+                isUiForeground = false,
+                isServiceAlreadyRunning = true,
+                hasMediaProjectionConsent = false,
+            ),
+        )
+        // Pre-API 31 has no background FGS start restriction.
+        assertTrue(
+            FgsStartGuardPolicy.canStartForegroundService(
+                sdkInt = 30,
+                isUiForeground = false,
+                isServiceAlreadyRunning = false,
+                hasMediaProjectionConsent = false,
+            ),
+        )
+    }
+
+    @Test
     fun mirrorStateWatchdogReactsToStreamingErrorAndPostStreamingIdle() {
         val watchdog = MirrorStateWatchdog()
         assertEquals(MirrorWatchdogAction.NONE, watchdog.onMirrorState(MirrorStateWatchdog.MIRROR_IDLE))
