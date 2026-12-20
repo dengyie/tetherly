@@ -27,6 +27,19 @@ pub fn prologue(hello_a: &Hello, hello_b: &Hello) -> Result<[u8; 32], CryptoErro
     Ok(h.finalize().into())
 }
 
+/// Derive a domain-bound prologue for an in-band `TAG_REKEY` handshake by
+/// binding `base_prologue` to the active transport's `handshake_hash`:
+/// `SHA256(base_prologue || handshake_hash)`.
+///
+/// Prevents an initial or prior handshake's `m1` from being replayed as a
+/// `TAG_REKEY` message on an active session.
+pub fn rekey_prologue(base_prologue: &[u8; 32], handshake_hash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(base_prologue);
+    h.update(handshake_hash);
+    h.finalize().into()
+}
+
 fn builder(prologue: &[u8]) -> Result<Builder<'_>, CryptoError> {
     let params = NOISE_PATTERN.parse()?;
     Ok(Builder::new(params).prologue(prologue))
@@ -231,5 +244,17 @@ mod tests {
             .read_message(&good.write_message(b"").unwrap())
             .unwrap();
         assert_eq!(resp2.remote_static(), Some(a.n_pk().as_slice()));
+    }
+
+    #[test]
+    fn rekey_prologue_binds_active_handshake_hash() {
+        let base = [0x11u8; 32];
+        let hh1 = [0x22u8; 32];
+        let hh2 = [0x33u8; 32];
+        let rp1 = rekey_prologue(&base, &hh1);
+        let rp2 = rekey_prologue(&base, &hh2);
+        assert_ne!(rp1, base);
+        assert_ne!(rp1, rp2);
+        assert_eq!(rp1, rekey_prologue(&base, &hh1));
     }
 }

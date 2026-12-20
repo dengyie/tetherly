@@ -1398,7 +1398,7 @@ pub fn load_or_create_identity(dir: &Path) -> Result<Identity, NodeStoreError> {
         return Ok(id);
     }
     let id = Identity::generate().map_err(|_| NodeStoreError::Rng)?;
-    atomic_write(&path, &id.to_bytes())?;
+    atomic_write(&path, &*id.to_bytes())?;
     info!(device_id = %id.device_id(), "created identity");
     Ok(id)
 }

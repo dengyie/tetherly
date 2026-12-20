@@ -238,6 +238,7 @@ proptest! {
                     let offer = FileOffer {
                         transfer_id: id.clone(),
                         files: vec![FileMeta { name, size, sha256: hex64(cur.u64()) , bundle: None, sha256_trailer: false, }],
+                        file_key: None,
                     };
                     if let Ok(t) = hub.offer(src.clone(), offer, 1) {
                         let n = &t.files[0].name;
@@ -278,6 +279,7 @@ proptest! {
             let offer = FileOffer {
                 transfer_id: format!("tr_{i}"),
                 files: vec![FileMeta { name: "a.bin".into(), size: 16, sha256: hex64(i as u64) , bundle: None, sha256_trailer: false, }],
+                file_key: None,
             };
             let _ = hub.offer(src.clone(), offer, 1);
         }
@@ -798,6 +800,7 @@ fn file_hub_requires_accept_before_done() {
             bundle: None,
             sha256_trailer: false,
         }],
+        file_key: None,
     };
     hub.offer(src, offer, 1).unwrap();
     assert!(hub

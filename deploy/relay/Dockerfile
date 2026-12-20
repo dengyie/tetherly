@@ -17,7 +17,10 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/tetherly-relay /usr/local/bin/tetherly-relay
 
 USER tetherly
-EXPOSE 45721 9090
+# Metrics stay bound to 127.0.0.1:9090 inside the container for HEALTHCHECK only;
+# pass `--metrics-listen 0.0.0.0:9090` together with a host loopback port map
+# (e.g. `127.0.0.1:9090:9090`) if scraping metrics from the host.
+EXPOSE 45721
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:9090/health || exit 1

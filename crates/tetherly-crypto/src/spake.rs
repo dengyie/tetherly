@@ -3,7 +3,7 @@
 use crate::error::CryptoError;
 use crate::kdf::derive_pair_password;
 use spake2::{Ed25519Group, Identity as SpakeIdentity, Password, Spake2};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct SpakeRole {
     state: Option<Spake2<Ed25519Group>>,
@@ -72,9 +72,11 @@ impl SpakeRole {
             .state
             .take()
             .ok_or_else(|| CryptoError::Spake2("used".into()))?;
-        let key = state
-            .finish(inbound)
-            .map_err(|e| CryptoError::Spake2(e.to_string()))?;
+        let key = Zeroizing::new(
+            state
+                .finish(inbound)
+                .map_err(|e| CryptoError::Spake2(e.to_string()))?,
+        );
         if key.len() < 32 {
             return Err(CryptoError::Spake2("short key".into()));
         }

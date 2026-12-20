@@ -48,6 +48,7 @@ fn phase0_session_cfg(identity: Identity, name: &str, pin: [u8; 8]) -> SessionCo
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     }
 }

@@ -801,10 +801,10 @@ where
 }
 
 fn generate_rendezvous_id() -> Result<String, NetError> {
-    let id = tetherly_crypto::Identity::generate()?;
-    let raw = id.to_bytes();
+    let mut raw = [0u8; 16];
+    tetherly_crypto::fill_random(&mut raw)?;
     let mut out = String::with_capacity(32);
-    for b in &raw[..16] {
+    for b in &raw {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
@@ -1080,16 +1080,66 @@ struct HostEntry {
 
 struct PendingRendezvous {
     host_device_id: String,
-    tx: oneshot::Sender<(RelayIo, OwnedSemaphorePermit)>,
+    tx: oneshot::Sender<RelayIo>,
 }
 
 struct RelayState {
     cfg: RelayServerConfig,
     stats: Arc<RelayServerStats>,
     conn_semaphore: Arc<Semaphore>,
+    /// Dedicated pre-auth admission cap (TLS + initial `TRLY1` line) so
+    /// unauthenticated slowloris sockets cannot exhaust `conn_semaphore`.
+    preauth_semaphore: Arc<Semaphore>,
+    /// Bounded pre-auth headroom allowing `TRLY1 ACCEPT` sockets to complete
+    /// handshake when `conn_semaphore` is saturated by pending `DIAL`s that
+    /// already pre-reserved their partner `ACCEPT` permits.
+    accept_preauth_semaphore: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     hosts: Mutex<HashMap<String, HostEntry>>,
     pending: Mutex<HashMap<String, PendingRendezvous>>,
+}
+
+struct AdmittedPermit {
+    conn_permit: Option<OwnedSemaphorePermit>,
+    preauth_permit: OwnedSemaphorePermit,
+}
+
+fn try_admit_connection(state: &RelayState) -> Option<AdmittedPermit> {
+    if let Ok(conn_permit) = state.conn_semaphore.clone().try_acquire_owned() {
+        if let Ok(preauth_permit) = state.preauth_semaphore.clone().try_acquire_owned() {
+            return Some(AdmittedPermit {
+                conn_permit: Some(conn_permit),
+                preauth_permit,
+            });
+        }
+        drop(conn_permit);
+        // Pre-auth slowloris cap saturated, but if a host ACCEPT is expected
+        // for an active pending rendezvous, allow bounded accept-only admission.
+        let has_pending = !state.pending.lock().expect("relay pending").is_empty();
+        if has_pending {
+            if let Ok(preauth_permit) = state.accept_preauth_semaphore.clone().try_acquire_owned() {
+                return Some(AdmittedPermit {
+                    conn_permit: None,
+                    preauth_permit,
+                });
+            }
+        }
+        return None;
+    }
+
+    // `conn_semaphore` has 0 free permits. If there is a pending rendezvous,
+    // its `DIAL` already pre-reserved the partner `ACCEPT` permit, so admit a
+    // bounded pre-auth handshake strictly to receive `TRLY1 ACCEPT`.
+    let has_pending = !state.pending.lock().expect("relay pending").is_empty();
+    if has_pending {
+        if let Ok(preauth_permit) = state.accept_preauth_semaphore.clone().try_acquire_owned() {
+            return Some(AdmittedPermit {
+                conn_permit: None,
+                preauth_permit,
+            });
+        }
+    }
+    None
 }
 
 struct PendingGuard {
@@ -1162,10 +1212,18 @@ pub async fn run_relay_server_with_tls(
     }
 
     let max_conns = cfg.max_connections.max(1);
+    let preauth_limit = if max_conns >= 4 {
+        (max_conns / 2).clamp(1, 256)
+    } else {
+        max_conns
+    };
+    let accept_preauth_limit = max_conns.clamp(1, 64);
     let state = Arc::new(RelayState {
         cfg,
         stats,
         conn_semaphore: Arc::new(Semaphore::new(max_conns)),
+        preauth_semaphore: Arc::new(Semaphore::new(preauth_limit)),
+        accept_preauth_semaphore: Arc::new(Semaphore::new(accept_preauth_limit)),
         next_conn_id: AtomicU64::new(1),
         hosts: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
@@ -1191,7 +1249,7 @@ pub async fn run_relay_server_with_tls(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
-                        let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                        let Some(admitted) = try_admit_connection(&state) else {
                             // Drop excess plaintext connections promptly instead of
                             // queueing unbounded rejection tasks or stalling the accept loop.
                             state
@@ -1211,7 +1269,7 @@ pub async fn run_relay_server_with_tls(
                                 RelayTransportKind::Plain,
                                 state,
                                 stop,
-                                permit,
+                                admitted,
                             )
                             .await;
                         });
@@ -1230,7 +1288,7 @@ pub async fn run_relay_server_with_tls(
             } => {
                 match accepted {
                     Ok(Some((stream, peer_addr))) => {
-                        let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                        let Some(admitted) = try_admit_connection(&state) else {
                             // A TLS client cannot receive a TRLY1 error until
                             // the handshake completes; closing here preserves
                             // the same connection admission limit.
@@ -1243,7 +1301,7 @@ pub async fn run_relay_server_with_tls(
                         };
                         configure_accepted_relay_tcp(&stream);
                         let Some(acceptor) = tls_acceptor.clone() else {
-                            drop(permit);
+                            drop(admitted);
                             drop(stream);
                             continue;
                         };
@@ -1290,7 +1348,7 @@ pub async fn run_relay_server_with_tls(
                                 RelayTransportKind::Tls,
                                 state,
                                 stop,
-                                permit,
+                                admitted,
                             )
                             .await;
                         });
@@ -1341,8 +1399,12 @@ async fn handle_client(
     transport: RelayTransportKind,
     state: Arc<RelayState>,
     mut shutdown: watch::Receiver<bool>,
-    permit: OwnedSemaphorePermit,
+    admitted: AdmittedPermit,
 ) {
+    let AdmittedPermit {
+        conn_permit,
+        preauth_permit,
+    } = admitted;
     let line = tokio::select! {
         _ = wait_shutdown(&mut shutdown) => return,
         res = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_line_bounded(&mut stream)) => {
@@ -1360,6 +1422,8 @@ async fn handle_client(
             }
         }
     };
+    // Initial handshake line parsed: release pre-auth slot immediately.
+    drop(preauth_permit);
 
     let parts: Vec<&str> = line.split(' ').collect();
     match parts.as_slice() {
@@ -1373,6 +1437,12 @@ async fn handle_client(
                 send_err(&mut stream, "bad_token").await;
                 return;
             }
+            let Some(permit) =
+                conn_permit.or_else(|| state.conn_semaphore.clone().try_acquire_owned().ok())
+            else {
+                send_err(&mut stream, "server_busy").await;
+                return;
+            };
             let _permit = permit;
             handle_host_register(stream, (*device_id).to_string(), transport, state, shutdown)
                 .await;
@@ -1391,7 +1461,20 @@ async fn handle_client(
                 send_err(&mut stream, "bad_token").await;
                 return;
             }
-            let _permit = permit;
+            let Some(dial_permit) =
+                conn_permit.or_else(|| state.conn_semaphore.clone().try_acquire_owned().ok())
+            else {
+                send_err(&mut stream, "server_busy").await;
+                return;
+            };
+            // Reserve the partner `ACCEPT` permit upfront so pending `DIAL`s can
+            // never exhaust `conn_semaphore` and self-deadlock their own `ACCEPT`.
+            let Ok(accept_permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                drop(dial_permit);
+                send_err(&mut stream, "server_busy").await;
+                return;
+            };
+            let _permits = (dial_permit, accept_permit);
             handle_dial(
                 stream,
                 peer_addr,
@@ -1422,7 +1505,10 @@ async fn handle_client(
                 send_err(&mut stream, "unknown_rendezvous").await;
                 return;
             };
-            if pending.tx.send((stream, permit)).is_err() {
+            // `handle_dial` already holds both tunnel permits (`dial_permit` +
+            // `accept_permit`), so release any extra pre-acquired `conn_permit`.
+            drop(conn_permit);
+            if pending.tx.send(stream).is_err() {
                 debug!(rendezvous_id = *rendezvous_id, "dialer gone before accept");
             }
         }
@@ -1580,7 +1666,7 @@ async fn handle_dial(
         return;
     };
 
-    let (tx, rx) = oneshot::channel::<(RelayIo, OwnedSemaphorePermit)>();
+    let (tx, rx) = oneshot::channel::<RelayIo>();
     let limit_hit = {
         let mut pending = state.pending.lock().expect("relay pending");
         let host_pending = pending
@@ -1616,7 +1702,7 @@ async fn handle_dial(
         return;
     }
 
-    let (mut host_stream, _host_permit) = tokio::select! {
+    let mut host_stream = tokio::select! {
         _ = wait_shutdown(&mut shutdown) => {
             drop(guard);
             return;
@@ -2783,6 +2869,8 @@ mod tests {
             },
             stats: Arc::new(RelayServerStats::default()),
             conn_semaphore: Arc::new(Semaphore::new(4)),
+            preauth_semaphore: Arc::new(Semaphore::new(2)),
+            accept_preauth_semaphore: Arc::new(Semaphore::new(4)),
             next_conn_id: AtomicU64::new(1),
             hosts: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -3052,5 +3140,159 @@ mod tests {
         let a = default_tls_client_config().unwrap();
         let b = default_tls_client_config().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn tight_max_connections_rendezvous_does_not_self_deadlock() {
+        // Exact capacity for 1 registered host + 1 bridged tunnel (2 sockets) = 3.
+        // Previously, 2 dialers or a single dialer + slowloris starved TRLY1 ACCEPT
+        // until rendezvous_ttl expired.
+        let cfg = RelayServerConfig {
+            token: Some("tight-tok".into()),
+            max_connections: 3,
+            rendezvous_ttl: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (addr, shutdown, handle) = spawn_test_relay(cfg).await;
+        let addr_str = addr.to_string();
+
+        let mut host = relay_register(
+            &addr_str,
+            "tdev_tight",
+            Some("tight-tok"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        // Dial 1 occupies dial_permit + pre-reserved accept_permit (all 3 permits in use).
+        let addr_d1 = addr_str.clone();
+        let dial1 = tokio::spawn(async move {
+            relay_dial(
+                &addr_d1,
+                "tdev_tight",
+                RelayChannel::Control,
+                Some("tight-tok"),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+
+        let (rdv1, ch1) = tokio::time::timeout(Duration::from_secs(2), host.next_incoming())
+            .await
+            .expect("host must receive INCOMING promptly")
+            .unwrap();
+        assert_eq!(ch1, RelayChannel::Control);
+
+        // While dial1 is pending (holding all 3 permits), a second DIAL must be
+        // rejected with server_busy (WouldBlock) instead of blocking ACCEPT.
+        let dial2_err = relay_dial(
+            &addr_str,
+            "tdev_tight",
+            RelayChannel::Control,
+            Some("tight-tok"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                dial2_err,
+                NetError::Io(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "second dial under tight limit must fail fast, got {dial2_err:?}"
+        );
+
+        // Host ACCEPT for dial1 MUST succeed even with 0 free conn_semaphore permits!
+        let mut h_stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_accept(&addr_str, &rdv1, Some("tight-tok"), Duration::from_secs(2)),
+        )
+        .await
+        .expect("relay_accept must not self-deadlock under tight max_connections")
+        .unwrap();
+        let (mut c_stream, _) = dial1.await.unwrap().unwrap();
+
+        c_stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        h_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        drop(c_stream);
+        drop(h_stream);
+        drop(host);
+        let _ = shutdown.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn preauth_slowloris_cannot_starve_rendezvous_accept() {
+        // Capacity for 1 host + 2 slowloris (preauth capped at max_conns/2 = 3) + 1 tunnel = 6.
+        let cfg = RelayServerConfig {
+            token: Some("sl-tok".into()),
+            max_connections: 6,
+            rendezvous_ttl: Duration::from_secs(3),
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (addr, shutdown, handle) = spawn_test_relay(cfg).await;
+        let addr_str = addr.to_string();
+
+        let mut host = relay_register(
+            &addr_str,
+            "tdev_sl",
+            Some("sl-tok"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        // Open 5 silent slowloris sockets; preauth cap (3) must drop the excess so
+        // conn_semaphore keeps headroom for authenticated DIAL + ACCEPT!
+        let mut slowloris = Vec::new();
+        for _ in 0..5 {
+            slowloris.push(TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Close 1 slowloris slot or verify preauth headroom still admits DIAL + ACCEPT
+        // once a preauth slot is free (and even while 2 slowloris remain held).
+        slowloris.truncate(2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let addr_d = addr_str.clone();
+        let dial = tokio::spawn(async move {
+            relay_dial(
+                &addr_d,
+                "tdev_sl",
+                RelayChannel::File,
+                Some("sl-tok"),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        let (rdv, ch) = tokio::time::timeout(Duration::from_secs(2), host.next_incoming())
+            .await
+            .expect("host must receive INCOMING despite slowloris sockets")
+            .unwrap();
+        assert_eq!(ch, RelayChannel::File);
+        let mut h_stream = relay_accept(&addr_str, &rdv, Some("sl-tok"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (mut c_stream, _) = dial.await.unwrap().unwrap();
+        c_stream.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        h_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+
+        drop(slowloris);
+        drop(c_stream);
+        drop(h_stream);
+        drop(host);
+        let _ = shutdown.send(true);
+        let _ = handle.await;
     }
 }

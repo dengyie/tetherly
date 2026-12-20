@@ -184,6 +184,7 @@ async fn unpaired_45719_refuses_pairing() {
         hello_override: None,
         resume_only: true,
         screen_only: false,
+        is_relayed: false,
         caps: None,
     };
     let err = match dial_session(stream, addr, &cfg).await {

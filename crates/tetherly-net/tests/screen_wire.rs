@@ -39,6 +39,7 @@ fn cfg(seed: u8, name: &str) -> SessionConfig {
         resume_only: false,
         screen_only: false,
         caps: None,
+        is_relayed: false,
     }
 }
 

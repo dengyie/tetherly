@@ -213,9 +213,11 @@ pub fn decompress_tile_lod(
     payload: &[u8],
     dst_w: u16,
     dst_h: u16,
-    _raw_len: usize,
+    raw_len: usize,
     codec: &dyn crate::ScreenCodec,
 ) -> Result<Vec<u8>, CoreError> {
+    let (_dst_pixels, _dst_len) =
+        super::tile_compress::validate_tile_decode_dims(dst_w, dst_h, raw_len)?;
     if payload.len() < 3 || payload[0] != TILE_SUBCODEC_LOD {
         return Err(CoreError::ScreenFrame);
     }
@@ -226,7 +228,8 @@ pub fn decompress_tile_lod(
     let factor = lod.scale_factor();
     let sub_w = (dst_w / factor).max(1);
     let sub_h = (dst_h / factor).max(1);
-    let sub_raw_len = sub_w as usize * sub_h as usize * 4;
+    let (_sub_pixels, sub_raw_len) =
+        super::tile_compress::validate_tile_decode_dims(sub_w, sub_h, 0)?;
 
     let decompressed_sub = match inner_codec {
         TILE_SUBCODEC_SOLID | TILE_SUBCODEC_BILEVEL | TILE_SUBCODEC_PALETTE16 => {
@@ -585,6 +588,8 @@ pub fn decompress_tile_motion(
     tile_h: u16,
     ref_canvas: &ScreenFrame,
 ) -> Result<Vec<u8>, CoreError> {
+    let (_pixels, total_bytes) =
+        super::tile_compress::validate_tile_decode_dims(tile_w, tile_h, 0)?;
     if payload.len() < 5 || payload[0] != TILE_SUBCODEC_MOTION {
         return Err(CoreError::ScreenFrame);
     }
@@ -609,14 +614,72 @@ pub fn decompress_tile_motion(
     }
 
     let tile_stride = (tile_w as usize) * bpp;
-    let mut decomp = vec![0u8; (tile_h as usize) * tile_stride];
+    let mut decomp = vec![0u8; total_bytes];
 
     for r in 0..tile_h as usize {
         let src_off = (ref_y as usize + r) * canvas_stride + (ref_x as usize) * bpp;
         let dst_off = r * tile_stride;
+        if src_off
+            .checked_add(tile_stride)
+            .is_none_or(|end| end > ref_canvas.bytes.len())
+        {
+            return Err(CoreError::ScreenFrame);
+        }
         decomp[dst_off..dst_off + tile_stride]
             .copy_from_slice(&ref_canvas.bytes[src_off..src_off + tile_stride]);
     }
 
     Ok(decomp)
+}
+
+#[cfg(test)]
+mod tile_lod_bounds_tests {
+    use super::*;
+
+    struct PanicCodec;
+    impl crate::ScreenCodec for PanicCodec {
+        fn compress(&self, _raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+            panic!("must not be called")
+        }
+        fn decompress(
+            &self,
+            _compressed: &[u8],
+            _expected_len: usize,
+        ) -> Result<Vec<u8>, CoreError> {
+            panic!("must reject oversized tile before invoking codec")
+        }
+    }
+
+    #[test]
+    fn decompress_tile_lod_and_motion_reject_hostile_65535_dims() {
+        let lod_payload = [
+            TILE_SUBCODEC_LOD,
+            TileLodLevel::Lod1 as u8,
+            TILE_SUBCODEC_SOLID,
+            TILE_SUBCODEC_SOLID,
+            1,
+            2,
+            3,
+            4,
+        ];
+        let motion_payload = [TILE_SUBCODEC_MOTION, 0, 0, 0, 0];
+        let rect = ScreenRect::new(0, 0, 64, 64).unwrap();
+        let canvas = ScreenFrame::raw(1, rect, PixelFormat::Rgba8, vec![0u8; 64 * 64 * 4]).unwrap();
+
+        for (w, h) in [
+            (u16::MAX, u16::MAX),
+            (SCREEN_TILE_MAX_SIZE + 1, 64),
+            (0, 64),
+            (64, 0),
+        ] {
+            assert_eq!(
+                decompress_tile_lod(&lod_payload, w, h, 0, &PanicCodec).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+            assert_eq!(
+                decompress_tile_motion(&motion_payload, 0, 0, w, h, &canvas).unwrap_err(),
+                CoreError::ScreenFrame
+            );
+        }
+    }
 }

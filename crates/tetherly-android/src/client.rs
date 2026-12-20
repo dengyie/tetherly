@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use tetherly_core::frame::{
     decode_unix_ms, ping, pong, CapsUpdate, ClipSet, FileDecision, FileDone, FileMeta, FileOffer,
-    InnerFrame, NotifyReply, ResourceHandoffFrame, FILE_REVERSE_PULL_MAGIC, FILE_STREAM_CAP,
-    HANDOFF_TITLE_MAX, TYPE_CAPS_UPDATE, TYPE_CLIP_SET, TYPE_FILE_ACCEPT, TYPE_FILE_DONE,
-    TYPE_FILE_OFFER, TYPE_FILE_REJECT, TYPE_LOCATE_REQUEST, TYPE_LOCATE_STOP, TYPE_MEDIA_STATE,
-    TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG, TYPE_REMOTE_SESSION_CLOSE,
-    TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP, TYPE_RESOURCE_HANDOFF,
+    InnerFrame, NotifyReply, ResourceHandoffFrame, FILE_KEY_CAP, FILE_REVERSE_PULL_MAGIC,
+    FILE_STREAM_CAP, HANDOFF_TITLE_MAX, IK_CONFIRM_CAP, TYPE_CAPS_UPDATE, TYPE_CLIP_SET,
+    TYPE_FILE_ACCEPT, TYPE_FILE_DONE, TYPE_FILE_OFFER, TYPE_FILE_REJECT, TYPE_LOCATE_REQUEST,
+    TYPE_LOCATE_STOP, TYPE_MEDIA_STATE, TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG,
+    TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
+    TYPE_RESOURCE_HANDOFF,
 };
 use tetherly_core::handoff::ResourceHandoffValidator;
 use tetherly_core::input_tunnel::{InputTunnelHeartbeatFrame, InputTunnelValidator};
@@ -32,7 +33,9 @@ use tetherly_core::{
     FILE_MAX, FILE_TOKEN_TTL_MS, SCREEN_AUDIO_CAP,
 };
 use tetherly_crypto::identity::Identity;
-use tetherly_crypto::{counter_nonce, file_token, FileCipher};
+use tetherly_crypto::{
+    counter_nonce, file_token, file_token_v2, random_file_key, FileCipher, Zeroizing,
+};
 use tetherly_net::filechan::{
     read_header_with_timeout, recv_chunks_to_sink, recv_digest_trailer, send_digest_trailer,
     send_stream_from_with_progress, CHUNK, FILE_CHUNK_TIMEOUT, FILE_HEADER_TIMEOUT,
@@ -70,6 +73,8 @@ const PHONE_CAPS: &[&str] = &[
     "handoff",
     "media",
     "locate",
+    FILE_KEY_CAP,
+    IK_CONFIRM_CAP,
 ];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -311,6 +316,7 @@ struct PendingOutboundFile {
     size: u64,
     digest_bytes: [u8; 32],
     sha256_trailer: bool,
+    file_key: Option<Zeroizing<[u8; 32]>>,
     created_at: Instant,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
@@ -701,10 +707,20 @@ impl SessionHandle {
                 return;
             }
 
-            let sha256_trailer = {
+            let (sha256_trailer, peer_supports_file_key) = {
                 let caps = peer_caps_bg.lock().unwrap_or_else(|e| e.into_inner());
-                caps.iter()
-                    .any(|c| c == FILE_STREAM_CAP || c == "file_stream")
+                let stream = caps
+                    .iter()
+                    .any(|c| c == FILE_STREAM_CAP || c == "file_stream");
+                let file_key = caps.iter().any(|c| c == FILE_KEY_CAP);
+                (stream, file_key)
+            };
+            let (file_key_hex, file_key) = if peer_supports_file_key {
+                let k = random_file_key();
+                let hex = hex_lower(&*k);
+                (Some(hex), Some(k))
+            } else {
+                (None, None)
             };
             let offer_sha = hex_lower(&digest_bytes);
             let pending_entry = PendingOutboundFile {
@@ -712,6 +728,7 @@ impl SessionHandle {
                 size,
                 digest_bytes,
                 sha256_trailer,
+                file_key,
                 created_at: Instant::now(),
                 cancel_flag: cf_bg.clone(),
                 cancel_notify: cn_bg.clone(),
@@ -749,6 +766,7 @@ impl SessionHandle {
                     bundle: None,
                     sha256_trailer,
                 }],
+                file_key: file_key_hex,
             };
             let Ok(frame) = offer.to_frame() else {
                 pending_out_bg
@@ -1455,6 +1473,7 @@ fn session_config_with_caps(
         hello_override: None,
         resume_only: false,
         screen_only: false,
+        is_relayed: false,
         caps: Some(caps),
     }
 }
@@ -2338,6 +2357,31 @@ impl Worker {
             return Ok(());
         }
 
+        let peer_requires_file_key = sess.peer_hello.caps.iter().any(|c| c == FILE_KEY_CAP)
+            || self
+                .peer_caps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|c| c == FILE_KEY_CAP);
+        let decoded_file_key = match offer.decode_file_key() {
+            Ok(Some(k)) => Some(Zeroizing::new(k)),
+            Ok(None) if peer_requires_file_key => {
+                warn!(
+                    transfer = %tid,
+                    "rejecting file offer missing file_key from filekey=1 peer"
+                );
+                send_file_reject(sess, &tid).await?;
+                return Ok(());
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warn!(transfer = %tid, %e, "rejecting file offer with invalid file_key");
+                send_file_reject(sess, &tid).await?;
+                return Ok(());
+            }
+        };
+
         let inbox_dir = self.data_dir.join("inbox");
         if let Err(e) = std::fs::create_dir_all(&inbox_dir) {
             warn!(%e, "failed to create inbox directory");
@@ -2346,7 +2390,10 @@ impl Worker {
         }
 
         let safe_name = sanitize_inbound_filename(&first.name);
-        let token = file_token(sess.handshake_hash(), tid.as_bytes());
+        let token = match decoded_file_key.as_ref() {
+            Some(key) => file_token_v2(key, tid.as_bytes()),
+            None => file_token(sess.handshake_hash(), tid.as_bytes()),
+        };
         let (cancel_flag, cancel_notify) =
             register_file_transfer(&self.file_transfers, &tid, &safe_name, total_size);
         let offer_ctx = PendingFileOffer {
@@ -2838,7 +2885,10 @@ impl Worker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .file_port;
-        let token = file_token(sess.handshake_hash(), tid.as_bytes());
+        let token = match out.file_key.as_ref() {
+            Some(key) => file_token_v2(key, tid.as_bytes()),
+            None => file_token(sess.handshake_hash(), tid.as_bytes()),
+        };
         if start > 0 {
             update_outbound_transfer_progress(&self.file_transfers, &tid, start);
         }
@@ -4069,6 +4119,8 @@ mod tests {
             "handoff",
             "media",
             "locate",
+            FILE_KEY_CAP,
+            IK_CONFIRM_CAP,
         ] {
             assert!(PHONE_CAPS.contains(&expected), "missing cap {expected}");
         }
@@ -4869,6 +4921,7 @@ mod tests {
                 size: 10,
                 digest_bytes: [0u8; 32],
                 sha256_trailer: false,
+                file_key: None,
                 created_at: Instant::now() - Duration::from_millis(FILE_TOKEN_TTL_MS + 1000),
                 cancel_flag: cf_oe,
                 cancel_notify: cn_oe,

@@ -259,7 +259,7 @@ proptest! {
         transfer_id in text(24),
         files in prop::collection::vec(file_meta(), 1..4),
     ) {
-        let a = FileOffer { transfer_id, files };
+        let a = FileOffer { transfer_id, files, file_key: None };
         let payload = a.to_frame().unwrap().payload;
         prop_assert_eq!(FileOffer::from_payload(&payload).unwrap(), a);
     }

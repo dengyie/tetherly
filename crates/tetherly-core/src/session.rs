@@ -9,6 +9,10 @@ use std::time::Duration;
 
 pub const PIN_TTL: Duration = Duration::from_secs(3 * 60);
 pub const PIN_MAX_FAILS: u32 = 5;
+/// Global cumulative PIN failure budget across all peers/IPs within a single
+/// `LOCKOUT` window. Stops forged-key rotation (or relayed peers without per-IP
+/// lockout) from bypassing `PIN_MAX_FAILS`.
+pub const GLOBAL_PIN_MAX_FAILS: u32 = PIN_MAX_FAILS * 3;
 pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
@@ -35,6 +39,7 @@ pub enum HelloDisposition {
 pub struct Lockout {
     fails: u32,
     locked_until_ms: u64,
+    last_fail_ms: u64,
 }
 
 impl Lockout {
@@ -43,22 +48,39 @@ impl Lockout {
     }
 
     pub fn record_failure(&mut self, now_ms: u64) {
+        self.record_failure_with_limit(now_ms, PIN_MAX_FAILS);
+    }
+
+    fn record_failure_with_limit(&mut self, now_ms: u64, max_fails: u32) {
+        if self.fails > 0 && self.expired(now_ms) {
+            self.fails = 0;
+            self.locked_until_ms = 0;
+        }
         self.fails = self.fails.saturating_add(1);
-        if self.fails >= PIN_MAX_FAILS {
+        self.last_fail_ms = now_ms;
+        if self.fails >= max_fails {
             self.locked_until_ms = now_ms.saturating_add(LOCKOUT.as_millis() as u64);
         }
     }
 
-    /// An expired lock is spent: the entry becomes eligible for eviction and
-    /// a fresh attacker gets a fresh fail budget. (Keeps the table bounded
-    /// without a time-stamped eviction queue.)
+    /// An entry is expired only when it is not actively locked AND at least
+    /// `LOCKOUT` has elapsed since `last_fail_ms`. Active pre-lockout counters
+    /// (`1..PIN_MAX_FAILS`) are therefore retained for the full `LOCKOUT`
+    /// window and cannot be wiped early by `sweep()`.
     pub fn expired(&self, now_ms: u64) -> bool {
-        !self.is_locked(now_ms)
+        if self.is_locked(now_ms) {
+            return false;
+        }
+        if self.fails == 0 {
+            return true;
+        }
+        now_ms.saturating_sub(self.last_fail_ms) >= LOCKOUT.as_millis() as u64
     }
 
     pub fn reset(&mut self) {
         self.fails = 0;
         self.locked_until_ms = 0;
+        self.last_fail_ms = 0;
     }
 
     pub fn fails(&self) -> u32 {
@@ -70,6 +92,7 @@ impl Lockout {
 pub struct LockoutTable {
     by_peer: std::collections::HashMap<DeviceId, Lockout>,
     by_ip: std::collections::HashMap<IpAddr, Lockout>,
+    global: Lockout,
 }
 
 /// Entries retained after a sweep. Lockout entries only matter while a lock
@@ -77,24 +100,57 @@ pub struct LockoutTable {
 /// is dead weight, and pre-auth keys are attacker-controlled, so an
 /// unbounded table would let a peer (or LAN scanner) grow it forever.
 const LOCKOUT_SWEEP_FLOOR: usize = 64;
+/// Hard ceiling for live locked entries so even a worst-case map stays bounded.
+const LOCKOUT_MAX_LOCKED: usize = 1024;
+
+fn sweep_map<K: Eq + std::hash::Hash + Clone>(
+    map: &mut std::collections::HashMap<K, Lockout>,
+    now_ms: u64,
+) {
+    if map.len() <= LOCKOUT_SWEEP_FLOOR {
+        return;
+    }
+    map.retain(|_, l| l.fails() > 0 && !l.expired(now_ms));
+    if map.len() <= LOCKOUT_SWEEP_FLOOR {
+        return;
+    }
+    // Evict lowest-fail, oldest *unlocked* entries first so active higher-fail
+    // counters and live locks are preserved while keeping table memory bounded.
+    let excess = map.len() - LOCKOUT_SWEEP_FLOOR;
+    let mut unlocked: Vec<(K, u32, u64)> = map
+        .iter()
+        .filter(|(_, l)| !l.is_locked(now_ms))
+        .map(|(k, l)| (k.clone(), l.fails(), l.last_fail_ms))
+        .collect();
+    unlocked.sort_by_key(|(_, fails, last_ms)| (*fails, *last_ms));
+    for (k, _, _) in unlocked.into_iter().take(excess) {
+        map.remove(&k);
+    }
+    if map.len() > LOCKOUT_MAX_LOCKED {
+        let locked_excess = map.len() - LOCKOUT_MAX_LOCKED;
+        let mut locked: Vec<(K, u64)> = map
+            .iter()
+            .map(|(k, l)| (k.clone(), l.locked_until_ms))
+            .collect();
+        locked.sort_by_key(|(_, until)| *until);
+        for (k, _) in locked.into_iter().take(locked_excess) {
+            map.remove(&k);
+        }
+    }
+}
 
 impl LockoutTable {
-    /// Drop entries whose lock expired with no new fails since. Called from
-    /// `fail` (the only writer) so attacker-forged keys cannot grow the
-    /// tables without bound; keeps a small floor so a live lock is never
-    /// evicted by a concurrent sweep of stale entries.
+    /// Drop expired entries and bound table size while preserving live locks
+    /// and higher-fail active counters.
     fn sweep(&mut self, now_ms: u64) {
-        if self.by_peer.len() > LOCKOUT_SWEEP_FLOOR {
-            self.by_peer
-                .retain(|_, l| l.fails() > 0 && !l.expired(now_ms));
-        }
-        if self.by_ip.len() > LOCKOUT_SWEEP_FLOOR {
-            self.by_ip
-                .retain(|_, l| l.fails() > 0 && !l.expired(now_ms));
-        }
+        sweep_map(&mut self.by_peer, now_ms);
+        sweep_map(&mut self.by_ip, now_ms);
     }
 
     pub fn check(&self, peer: Option<&DeviceId>, ip: Option<IpAddr>, now_ms: u64) -> bool {
+        if self.global.is_locked(now_ms) {
+            return true;
+        }
         if let Some(id) = peer {
             if self.by_peer.get(id).is_some_and(|l| l.is_locked(now_ms)) {
                 return true;
@@ -118,6 +174,8 @@ impl LockoutTable {
         if let Some(ip) = ip {
             self.by_ip.entry(ip).or_default().record_failure(now_ms);
         }
+        self.global
+            .record_failure_with_limit(now_ms, GLOBAL_PIN_MAX_FAILS);
         self.sweep(now_ms);
     }
 
@@ -132,6 +190,17 @@ impl LockoutTable {
                 l.reset();
             }
         }
+        self.global.reset();
+    }
+
+    /// Reset the global cumulative PIN failure budget (for example, when a
+    /// local user rotates or explicitly clears the active pairing PIN).
+    pub fn reset_global_pin_fails(&mut self) {
+        self.global.reset();
+    }
+
+    pub fn global_fails(&self) -> u32 {
+        self.global.fails()
     }
 
     pub fn fails_for(&self, peer: &DeviceId) -> u32 {
@@ -298,7 +367,75 @@ mod tests {
             !t.by_peer.contains_key(&DeviceId::from_id_pk(&[7u8; 32])),
             "expired entry swept"
         );
+        // The flood tripped global lockout; after resetting global fails,
+        // the previously-expired peer's own budget is fresh again.
+        assert!(
+            t.check(Some(&id), None, after),
+            "flood of forged keys must trip global PIN lockout"
+        );
+        t.reset_global_pin_fails();
         assert!(!t.check(Some(&id), None, after), "budget is fresh again");
+    }
+
+    /// Regression test: 65 distinct forged keys must NOT wipe an active
+    /// 3-fail counter, and rotating forged keys must engage global lockout.
+    #[test]
+    fn sixty_five_distinct_keys_do_not_wipe_active_three_fail_counter() {
+        let mut t = LockoutTable::default();
+        let target = DeviceId::from_id_pk(&[0x42; 32]);
+        for i in 0..3 {
+            t.fail(Some(&target), None, 1_000 + i);
+        }
+        assert_eq!(t.fails_for(&target), 3);
+        assert!(
+            !t.by_peer.get(&target).unwrap().expired(1_002),
+            "3-fail entry must not be expired immediately"
+        );
+        assert!(
+            !t.by_peer
+                .get(&target)
+                .unwrap()
+                .expired(1_002 + LOCKOUT.as_millis() as u64 - 1),
+            "3-fail entry must stay unexpired for the full LOCKOUT window"
+        );
+        assert!(
+            t.by_peer
+                .get(&target)
+                .unwrap()
+                .expired(1_002 + LOCKOUT.as_millis() as u64),
+            "3-fail entry expires after LOCKOUT elapses since last_fail_ms"
+        );
+
+        // Rotate 65 distinct forged keys (each failing once) to trigger sweep().
+        for n in 0..65usize {
+            let mut pk = [0u8; 32];
+            pk[0] = 0xC0 + (n % 0x10) as u8;
+            pk[1] = (n / 0x10) as u8 + 1;
+            let forged = DeviceId::from_id_pk(&pk);
+            t.fail(Some(&forged), None, 1_010 + n as u64);
+        }
+
+        // Active 3-fail counter MUST survive sweep intact.
+        assert_eq!(
+            t.fails_for(&target),
+            3,
+            "65 forged keys must never wipe an active 3-fail counter"
+        );
+        // Rotating forged keys MUST trip global PIN lockout.
+        let fresh = DeviceId::from_id_pk(&[0xFE; 32]);
+        assert!(
+            t.check(Some(&fresh), None, 1_100),
+            "rotating forged keys must engage global lockout"
+        );
+        // After resetting global fails, 2 more failures on `target` lock it directly.
+        t.reset_global_pin_fails();
+        assert!(!t.check(Some(&target), None, 1_100));
+        t.fail(Some(&target), None, 1_101);
+        t.fail(Some(&target), None, 1_102);
+        assert!(
+            t.check(Some(&target), None, 1_102),
+            "target must lock after 3 preserved fails + 2 additional fails"
+        );
     }
 
     #[test]

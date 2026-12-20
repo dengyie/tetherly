@@ -119,6 +119,7 @@ fn corpus() -> Vec<Vec<u8>> {
                 bundle: None,
                 sha256_trailer: false,
             }],
+            file_key: None,
         }
         .to_frame()
         .unwrap()

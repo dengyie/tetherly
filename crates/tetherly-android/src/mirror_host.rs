@@ -608,6 +608,7 @@ async fn run_mirror_host_inner(
         hello_override: None,
         resume_only: true,
         screen_only: true,
+        is_relayed: false,
         caps: Some(vec![
             "screen".into(),
             "screencodecs=h264".into(),
@@ -662,6 +663,7 @@ async fn run_mirror_host_inner(
             hello_override: None,
             resume_only: true,
             screen_only: false,
+            is_relayed: false,
             caps: Some(vec![
                 "input".into(),
                 input_units_cap(),

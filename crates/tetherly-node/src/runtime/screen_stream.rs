@@ -419,6 +419,7 @@ impl Node {
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
+        cfg.is_relayed = Self::is_relay_synth_addr(addr);
         cfg.caps = Some(vec![
             "screen".to_string(),
             tetherly_core::SCREEN_AUDIO_CAP.to_string(),
@@ -450,6 +451,7 @@ impl Node {
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
+        cfg.is_relayed = Self::is_relay_synth_addr(addr);
         cfg.caps = Some(vec![
             "screen".to_string(),
             tetherly_core::SCREEN_AUDIO_CAP.to_string(),

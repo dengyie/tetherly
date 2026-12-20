@@ -18,7 +18,10 @@ pub mod vectors;
 pub use aead::{aead_open, aead_seal, counter_nonce, FileCipher};
 pub use error::CryptoError;
 pub use identity::Identity;
-pub use kdf::{argon2id_pin, derive_pair_password, file_token};
-pub use noise::{prologue, NoiseHandshake, NoiseTransport, NOISE_PATTERN};
+pub use kdf::{
+    argon2id_pin, derive_pair_password, file_token, file_token_v2, fill_random, random_file_key,
+};
+pub use noise::{prologue, rekey_prologue, NoiseHandshake, NoiseTransport, NOISE_PATTERN};
 pub use pairbind::{decrypt_pairbind, encrypt_pairbind, PairBind, PairBindRole};
 pub use spake::SpakeRole;
+pub use zeroize::Zeroizing;

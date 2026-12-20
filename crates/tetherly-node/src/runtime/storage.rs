@@ -160,6 +160,7 @@ pub(super) struct OutboundFile {
     pub(super) source: OutboundSource,
     pub(super) size: u64,
     pub(super) created_mono_ms: u64,
+    pub(super) file_key: Option<tetherly_crypto::Zeroizing<[u8; 32]>>,
 }
 
 /// An already-validated inbox file ready for a bounded HTTP download.

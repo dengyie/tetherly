@@ -14,12 +14,18 @@
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Bound the lifetime of one file data stream.
 /// Maximum bytes read from a single loopback HTTP response (32 MiB).
 pub const MAX_LOOPBACK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum bytes read for a single SSE line (status, header, or event line).
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Maximum HTTP response headers accepted during an SSE handshake.
+pub const MAX_SSE_HANDSHAKE_HEADERS: usize = 64;
 
 /// Deadline for establishing the loopback TCP connection itself.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,21 +81,50 @@ fn timed_out(what: &str, budget: Duration) -> io::Error {
 /// Split a raw HTTP response into `(status_code, body)`.
 ///
 /// Binary safe: the body is located by the `\r\n\r\n` separator, never by
-/// `String` conversion. A response without headers yields code `0` and an empty
-/// body rather than an error, which is what the callers' status checks expect.
+/// `String` conversion. A response missing the `\r\n\r\n` header terminator
+/// yields `(0, Vec::new())` rather than parsing a truncated status line as
+/// success.
 pub fn parse_http_response(buf: &[u8]) -> (u16, Vec<u8>) {
-    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
-    let (head_bytes, body_bytes) = match header_end {
-        Some(pos) => (&buf[..pos], &buf[pos + 4..]),
-        None => (buf, &[][..]),
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return (0, Vec::new());
     };
+    let head_bytes = &buf[..pos];
+    let body_bytes = &buf[pos + 4..];
     let head_text = String::from_utf8_lossy(head_bytes);
     let code = head_text
-        .split_whitespace()
-        .nth(1)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     (code, body_bytes.to_vec())
+}
+
+fn parse_content_length(head_bytes: &[u8]) -> io::Result<Option<usize>> {
+    let head_text = String::from_utf8_lossy(head_bytes);
+    let mut expected: Option<usize> = None;
+    for line in head_text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let parsed = value.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Content-Length header in loopback HTTP response",
+                    )
+                })?;
+                if let Some(prev) = expected {
+                    if prev != parsed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "conflicting Content-Length headers in loopback HTTP response",
+                        ));
+                    }
+                }
+                expected = Some(parsed);
+            }
+        }
+    }
+    Ok(expected)
 }
 
 async fn connect(port: u16, connect_timeout: Duration) -> io::Result<TcpStream> {
@@ -131,6 +166,30 @@ async fn exchange(
                 io::ErrorKind::InvalidData,
                 format!("loopback response exceeded {MAX_LOOPBACK_RESPONSE_BYTES} bytes"),
             ));
+        }
+        let is_head_req = head.starts_with("HEAD ");
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if let Some(expected_len) = parse_content_length(&buf[..pos])? {
+                if !is_head_req {
+                    let body_len = buf.len() - (pos + 4);
+                    if body_len < expected_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "truncated loopback response body: expected {expected_len} bytes, got {body_len}"
+                            ),
+                        ));
+                    }
+                    if body_len > expected_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "loopback response body length {body_len} exceeded Content-Length {expected_len}"
+                            ),
+                        ));
+                    }
+                }
+            }
         }
         Ok::<_, io::Error>(parse_http_response(&buf))
     };
@@ -196,7 +255,22 @@ fn auth_line(token: Option<&str>) -> io::Result<String> {
     }
 }
 
+fn validate_http_token(label: &str, value: &str) -> io::Result<()> {
+    if value.is_empty()
+        || value.contains(['\r', '\n', '\0'])
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid character in HTTP {label}"),
+        ));
+    }
+    Ok(())
+}
+
 fn body_head(method: &str, path: &str, body: &[u8], token: Option<&str>) -> io::Result<String> {
+    validate_http_token("method", method)?;
+    validate_http_token("path", path)?;
     Ok(format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         auth_line(token)?,
@@ -205,6 +279,8 @@ fn body_head(method: &str, path: &str, body: &[u8], token: Option<&str>) -> io::
 }
 
 fn headless_head(method: &str, path: &str, token: Option<&str>) -> io::Result<String> {
+    validate_http_token("method", method)?;
+    validate_http_token("path", path)?;
     Ok(format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Connection: close\r\n\r\n",
         auth_line(token)?
@@ -310,35 +386,106 @@ pub async fn loopback_put(port: u16, path: &str, body: &[u8]) -> io::Result<(u16
     .await
 }
 
+/// Read one `\n`-terminated line from `reader` bounded to `max_bytes` (excluding
+/// line ending). Strips a trailing `\r` when `\r\n` is used.
+async fn read_bounded_sse_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl];
+            if line.len() + chunk.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("SSE line exceeded {max_bytes} bytes"),
+                ));
+            }
+            line.extend_from_slice(chunk);
+            reader.consume(nl + 1);
+            break;
+        }
+        let take = available.len();
+        if line.len() + take > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SSE line exceeded {max_bytes} bytes"),
+            ));
+        }
+        line.extend_from_slice(available);
+        reader.consume(take);
+    }
+    if line.ends_with(b"\r") {
+        line.pop();
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 /// An active Server-Sent Events stream from a loopback UI endpoint.
 pub struct SseStream {
-    lines: Lines<BufReader<TcpStream>>,
+    reader: BufReader<TcpStream>,
     idle_timeout: Duration,
 }
 
 impl SseStream {
-    /// Read the next event payload.
+    /// Read the next event payload per WHATWG EventSource framing.
     ///
-    /// Blank separator lines and comments (the node's `: ping` keep-alive) are
-    /// skipped; each of them still refreshes the idle deadline, so a quiet
-    /// stream stays open while a silent one fails. Returns `Ok(None)` on a
-    /// clean close and `TimedOut` if nothing at all arrives within the idle
-    /// deadline.
+    /// Multiple `data:` lines within one event block are accumulated and joined
+    /// with `\n` when the blank separator line arrives. Comments (e.g. `: ping`)
+    /// and empty blocks are skipped while refreshing the idle deadline. Every
+    /// line and assembled event is bounded by [`MAX_SSE_LINE_BYTES`].
     pub async fn next_event(&mut self) -> io::Result<Option<String>> {
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut total_bytes: usize = 0;
         loop {
-            let line = match tokio::time::timeout(self.idle_timeout, self.lines.next_line()).await {
+            let line = match tokio::time::timeout(
+                self.idle_timeout,
+                read_bounded_sse_line(&mut self.reader, MAX_SSE_LINE_BYTES),
+            )
+            .await
+            {
                 Ok(res) => res?,
                 Err(_) => return Err(timed_out("SSE event", self.idle_timeout)),
             };
             let Some(line) = line else {
                 return Ok(None);
             };
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') {
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    return Ok(Some(data_lines.join("\n")));
+                }
                 continue;
             }
-            if let Some(payload) = trimmed.strip_prefix("data:") {
-                return Ok(Some(payload.trim().to_string()));
+            if line.starts_with(':') {
+                continue;
+            }
+            let data_piece = if let Some(rest) = line.strip_prefix("data:") {
+                Some(rest.strip_prefix(' ').unwrap_or(rest))
+            } else if line == "data" {
+                Some("")
+            } else {
+                None
+            };
+            if let Some(piece) = data_piece {
+                let extra = piece.len() + usize::from(!data_lines.is_empty());
+                if total_bytes.saturating_add(extra) > MAX_SSE_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("SSE event payload exceeded {MAX_SSE_LINE_BYTES} bytes"),
+                    ));
+                }
+                total_bytes += extra;
+                data_lines.push(piece.to_string());
             }
         }
     }
@@ -375,6 +522,7 @@ async fn loopback_sse_connect_path_with_deadlines(
     handshake_timeout: Duration,
     idle_timeout: Duration,
 ) -> io::Result<SseStream> {
+    validate_http_token("path", path)?;
     let fut = async {
         let mut stream = connect(port, CONNECT_TIMEOUT).await?;
         let token = api_token_for(port);
@@ -385,8 +533,10 @@ async fn loopback_sse_connect_path_with_deadlines(
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
 
-        let mut lines = BufReader::new(stream).lines();
-        let status_line = lines.next_line().await?.unwrap_or_default();
+        let mut reader = BufReader::new(stream);
+        let status_line = read_bounded_sse_line(&mut reader, MAX_SSE_LINE_BYTES)
+            .await?
+            .unwrap_or_default();
         let status = status_line
             .split_whitespace()
             .nth(1)
@@ -398,15 +548,31 @@ async fn loopback_sse_connect_path_with_deadlines(
             )));
         }
         let mut content_type = None;
-        while let Some(header) = lines.next_line().await? {
-            if header.trim().is_empty() {
+        let mut header_count = 0usize;
+        let mut saw_header_end = false;
+        while let Some(header) = read_bounded_sse_line(&mut reader, MAX_SSE_LINE_BYTES).await? {
+            if header.is_empty() {
+                saw_header_end = true;
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_SSE_HANDSHAKE_HEADERS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("SSE HTTP handshake exceeded {MAX_SSE_HANDSHAKE_HEADERS} headers"),
+                ));
             }
             if let Some((name, value)) = header.split_once(':') {
                 if name.trim().eq_ignore_ascii_case("content-type") {
                     content_type = Some(value.trim().to_ascii_lowercase());
                 }
             }
+        }
+        if !saw_header_end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "SSE HTTP handshake closed before header terminator",
+            ));
         }
         if !content_type
             .as_deref()
@@ -417,7 +583,7 @@ async fn loopback_sse_connect_path_with_deadlines(
             ));
         }
         Ok(SseStream {
-            lines,
+            reader,
             idle_timeout,
         })
     };
@@ -780,5 +946,194 @@ mod tests {
         set_port_api_token(40001, None);
         assert_ne!(api_token_for(40001).as_deref(), Some("node-a"));
         set_port_api_token(40002, None);
+    }
+
+    #[test]
+    fn parse_http_response_returns_zero_when_header_terminator_missing() {
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5"),
+            (0, Vec::new())
+        );
+        assert_eq!(parse_http_response(b"HTTP/1.1 200 OK\r\n"), (0, Vec::new()));
+    }
+
+    #[test]
+    fn method_and_path_reject_crlf_nul_and_whitespace_injection() {
+        for bad in [
+            "",
+            "GET ",
+            "GET\r\nInjected: 1",
+            "GET\nEvil",
+            "GET\0",
+            "GET\tX",
+        ] {
+            assert_eq!(
+                headless_head(bad, "/ok", None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                body_head(bad, "/ok", b"{}", None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for bad_path in ["", "/a b", "/a\r\nX-Injected: 1", "/a\nX", "/a\0b", "/a\tb"] {
+            assert_eq!(
+                headless_head("GET", bad_path, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                body_head("POST", bad_path, b"{}", None).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_returns_unexpected_eof_on_truncated_content_length_body() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let err = exchange(
+            port,
+            headless_head("GET", "/api/v1/health", None).unwrap(),
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_accumulates_multiline_data_and_enforces_line_and_header_bounds() {
+        // 1. Multi-line WHATWG SSE data: accumulation.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                      event: update\n\
+                      data: line one\n\
+                      data:  indented\n\
+                      data:line three\n\
+                      \n\
+                      data: second\n\
+                      \n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let mut sse = loopback_v1_events_connect_with_deadlines(
+            port,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sse.next_event().await.unwrap().as_deref(),
+            Some("line one\n indented\nline three")
+        );
+        assert_eq!(sse.next_event().await.unwrap().as_deref(), Some("second"));
+        assert_eq!(sse.next_event().await.unwrap(), None);
+        server.await.unwrap();
+
+        // 2. Reject > MAX_SSE_HANDSHAKE_HEADERS headers.
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = tokio::spawn(async move {
+            let (mut stream, _) = listener2.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let mut resp = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n");
+            for i in 0..=MAX_SSE_HANDSHAKE_HEADERS {
+                resp.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let err = match loopback_v1_events_connect_with_deadlines(
+            port2,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            Ok(_) => panic!("excessive SSE headers must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        server2.await.unwrap();
+
+        // 3. Reject oversized SSE line (> MAX_SSE_LINE_BYTES).
+        let listener3 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server3 = tokio::spawn(async move {
+            let (mut stream, _) = listener3.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ")
+                .await;
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent <= MAX_SSE_LINE_BYTES + 64 {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+            let _ = done_rx.await;
+        });
+        let mut sse3 = loopback_v1_events_connect_with_deadlines(
+            port3,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let err3 = sse3.next_event().await.unwrap_err();
+        assert_eq!(err3.kind(), io::ErrorKind::InvalidData, "{err3}");
+        let _ = done_tx.send(());
+        let _ = server3.await;
     }
 }
