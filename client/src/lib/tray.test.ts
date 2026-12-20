@@ -1116,4 +1116,98 @@ describe("tray panel compact route", () => {
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
     }
   });
+
+  it("surfaces restartDaemonService failures visibly in tray popover and routes Tauri tray actions through tray_panel_action command", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    const prevBridge = (globalThis as { tetherlyTray?: unknown }).tetherlyTray;
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const emitSpy = vi.fn();
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = undefined;
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          invoked.push({ cmd, args });
+          if (cmd === "link_state") return "offline" as T;
+          if (cmd === "daemon_link_detail") {
+            return { state: "offline", reason: "refused", last_error: "connection refused", since_ms: 1 } as T;
+          }
+          if (cmd === "restart_daemon_service") {
+            return {
+              ok: false,
+              method: "schtasks:access_denied",
+              message: "需要管理员 UAC 权限重启系统服务",
+            } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        emit: emitSpy,
+        listen: async () => () => {},
+      },
+    };
+    try {
+      const t = new MockTransport();
+      location.hash = "#tray";
+      render(App, { transport: t });
+      t.setLinkState("offline");
+
+      const restartBtn = await screen.findByTestId("tray-restart-daemon");
+      await fireEvent.click(restartBtn);
+      const errBanner = await screen.findByTestId("tray-error");
+      expect(errBanner.textContent).toContain("需要管理员 UAC 权限重启系统服务");
+      expect(invoked.some((c) => c.cmd === "restart_daemon_service")).toBe(true);
+
+      await fireEvent.click(screen.getByTestId("tray-quit"));
+      await waitFor(() =>
+        expect(invoked).toContainEqual({
+          cmd: "tray_panel_action",
+          args: { payload: { action: "quit" } },
+        }),
+      );
+      expect(emitSpy).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+      (globalThis as { tetherlyTray?: unknown }).tetherlyTray = prevBridge;
+    }
+  });
+
+  it("clears expired PIN and relay_token QR immediately when countdown hits 0", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/pairing/pin") {
+          return {
+            pin: "11223344",
+            expires_in_secs: 2,
+            pair_uri: "tetherly://pair?addrs=10.0.0.2&port=45717&pin=11223344&relay_token=tok_secret",
+          };
+        }
+        return {};
+      });
+      location.hash = "#tray";
+      render(App, { transport: t });
+      t.setLinkState("live");
+      t.emit({
+        id: 1,
+        type: "snapshot",
+        data: {
+          ...snapshot([]),
+          pairing: { pin_active: true, pin_expires_in_secs: 2 },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+
+      await fireEvent.click(screen.getByTestId("tray-pair-toggle"));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screen.getByTestId("tray-pair-pin").textContent).toContain("11223344");
+      expect(screen.getByTestId("tray-pair-qr")).toBeTruthy();
+
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(screen.queryByTestId("tray-pair-pin")).toBeNull();
+      expect(screen.queryByTestId("tray-pair-qr")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

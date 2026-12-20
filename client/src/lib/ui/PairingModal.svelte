@@ -10,6 +10,7 @@
     normalizeDialRequest,
     pairUriContainsRelayToken,
     parsePairDialTargets,
+    parsePairingUri,
     type PairingDialPrefill,
   } from "../pairing";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../qr";
@@ -95,7 +96,7 @@
     [...devices.byId.values()].filter((d) => !d.trusted && !d.blocked),
   );
   const pinActive = $derived(pairing.pairing?.pin_active === true);
-  const effectivePinActive = $derived(pinActive || Boolean(pin));
+  const effectivePinActive = $derived((pinActive && remainingSecs > 0) || Boolean(pin));
   const pinPct = $derived(
     effectivePinActive && totalWindowSecs > 0
       ? Math.min(100, Math.round((remainingSecs / totalWindowSecs) * 100))
@@ -255,7 +256,12 @@
   $effect(() => {
     if (!countingDown) return;
     const id = setInterval(() => {
-      remainingSecs = Math.max(0, remainingSecs - 1);
+      const next = Math.max(0, remainingSecs - 1);
+      remainingSecs = next;
+      if (next === 0) {
+        pin = "";
+        pinGrant = null;
+      }
     }, 1000);
     return () => clearInterval(id);
   });
@@ -337,19 +343,48 @@
     queueMicrotask(() => dialPinEl?.focus());
   }
 
+  function handleDialTargetInput(raw: string) {
+    const parsed = parsePairingUri(raw);
+    if (!parsed) return;
+    dialCandidateTargets = parsed.targets;
+    dialTarget = parsed.primaryTarget || parsed.device_id || "";
+    if (parsed.pin) {
+      dialPin = parsed.pin;
+    }
+    if (parsed.name) {
+      prefillPeerName = parsed.name;
+    }
+    if (parsed.relay) {
+      void verifyPrefillRelay(parsed.relay);
+    } else {
+      relayMismatchWarning = null;
+    }
+    pushToast("已解析配对链接，请核对地址与 PIN 后点击连接", "info");
+  }
+
   async function submitDial() {
     const t = dialTarget.trim();
     if (!t || dialBusy) return;
     dialBusy = true;
-    const manualTargets = parsePairDialTargets(t);
-    const baseTargets = manualTargets.length > 0 ? manualTargets : [t];
-    const candidates =
-      baseTargets.length === 1 &&
-      dialCandidateTargets.length > 1 &&
-      baseTargets[0] === dialCandidateTargets[0]
-        ? dialCandidateTargets
-        : baseTargets;
-    const firstReq = normalizeDialRequest(candidates[0], dialPin);
+    const parsedUri = parsePairingUri(t);
+    const effectivePin = dialPin.trim() || parsedUri?.pin || "";
+    let candidates: string[];
+    if (parsedUri && parsedUri.targets.length > 0) {
+      candidates = parsedUri.targets;
+      dialCandidateTargets = parsedUri.targets;
+      if (parsedUri.name && !prefillPeerName) prefillPeerName = parsedUri.name;
+      if (parsedUri.relay) void verifyPrefillRelay(parsedUri.relay);
+    } else {
+      const manualTargets = parsePairDialTargets(t);
+      const baseTargets = manualTargets.length > 0 ? manualTargets : [t];
+      candidates =
+        baseTargets.length === 1 &&
+        dialCandidateTargets.length > 1 &&
+        baseTargets[0] === dialCandidateTargets[0]
+          ? dialCandidateTargets
+          : baseTargets;
+    }
+    const firstReq = normalizeDialRequest(candidates[0], effectivePin);
     dialedTargetOnSubmit = firstReq.addr ?? firstReq.peer ?? candidates[0];
     let connectedTarget = dialedTargetOnSubmit;
     try {
@@ -357,7 +392,7 @@
         let lastError: unknown;
         for (let i = 0; i < candidates.length; i += 1) {
           const candidate = candidates[i];
-          const req = normalizeDialRequest(candidate, dialPin);
+          const req = normalizeDialRequest(candidate, effectivePin);
           const candidateLabel = req.addr ?? req.peer ?? candidate;
           dialedTargetOnSubmit = candidateLabel;
           try {
@@ -636,7 +671,7 @@
               {#if prefillPeerName}
                 来自配对链接 <strong class="text-[var(--fg)]">{prefillPeerName}</strong> — 请核对地址与 PIN 后点击「发起配对连接」。
               {:else}
-                输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对方屏幕上显示的 8 位 PIN。
+                输入对端局域网 / EasyTier 地址（如 10.126.126.13）、8 位 PIN，或直接粘贴 <span class="mono">tetherly://pair?...</span> 配对链接。
               {/if}
             </div>
             {#if relayMismatchWarning}
@@ -647,8 +682,9 @@
                 aria-label="弹窗对端地址或设备 ID"
                 class="input flex-1 min-w-[180px] mono"
                 bind:value={dialTarget}
+                oninput={(e) => handleDialTargetInput((e.currentTarget as HTMLInputElement).value)}
                 disabled={dialBusy}
-                placeholder="IP:45717 或设备名"
+                placeholder="IP:45717、设备名或 tetherly://pair 链接"
               />
               <input
                 bind:this={dialPinEl}

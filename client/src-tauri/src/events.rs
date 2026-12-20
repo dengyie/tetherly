@@ -140,6 +140,10 @@ impl LinkStateCell {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// One forwarded frame: the envelope minus nothing — `{seq, type, data}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WireEvent {
@@ -147,6 +151,11 @@ pub struct WireEvent {
     #[serde(rename = "type")]
     pub ty: String,
     pub data: serde_json::Value,
+    /// `true` only when replayed from the shell's cached `LATEST_SNAPSHOT` on
+    /// window wake so the SPA refreshes state without wiping transient UI state
+    /// or duplicating snapshot log entries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replay: bool,
 }
 
 /// Parse one SSE frame (header block already split into lines). The wire
@@ -194,7 +203,12 @@ pub fn parse_frame(lines: &[&str]) -> Option<WireEvent> {
         parsed
     };
     let data = unwrap_payload(&ty, bare);
-    Some(WireEvent { seq, ty, data })
+    Some(WireEvent {
+        seq,
+        ty,
+        data,
+        replay: false,
+    })
 }
 
 /// The daemon serializes `Event` with `#[serde(tag = "type")]` and named
@@ -265,11 +279,18 @@ pub fn is_tray_dirty() -> bool {
     TRAY_DIRTY.load(Ordering::Acquire)
 }
 
-pub fn latest_snapshot_event() -> Option<WireEvent> {
-    LATEST_SNAPSHOT
-        .lock()
+fn latest_snapshot_event_from(slot: &Mutex<Option<WireEvent>>) -> Option<WireEvent> {
+    slot.lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+        .map(|mut ev| {
+            ev.replay = true;
+            ev
+        })
+}
+
+pub fn latest_snapshot_event() -> Option<WireEvent> {
+    latest_snapshot_event_from(&LATEST_SNAPSHOT)
 }
 
 pub fn clear_snapshot_cache() {
@@ -1007,6 +1028,7 @@ mod tests {
             seq: 1,
             ty: "diagnostic".into(),
             data: serde_json::json!({"kind": "log_line"}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &diag);
         assert!(!dirty.load(Ordering::Acquire));
@@ -1021,6 +1043,7 @@ mod tests {
                 "pairing": {"pin_active": false},
                 "input": {"seat": "local", "peer": null}
             }),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &initial);
         assert!(dirty.swap(false, Ordering::AcqRel));
@@ -1030,6 +1053,7 @@ mod tests {
             seq: 3,
             ty: "input.changed".into(),
             data: serde_json::json!({"seat": "remote", "peer": "d1"}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, true, &input_ev);
         assert!(!dirty.load(Ordering::Acquire), "visible tray stays clean");
@@ -1038,6 +1062,7 @@ mod tests {
             seq: 4,
             ty: "device.updated".into(),
             data: serde_json::json!({"id": "d1", "name": "Mac", "online": true}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &dev_up);
         assert!(dirty.swap(false, Ordering::AcqRel));
@@ -1046,6 +1071,7 @@ mod tests {
             seq: 5,
             ty: "device.updated".into(),
             data: serde_json::json!({"id": "d2", "name": "Phone", "online": true}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &dev_add);
         assert!(dirty.swap(false, Ordering::AcqRel));
@@ -1054,6 +1080,7 @@ mod tests {
             seq: 6,
             ty: "device.removed".into(),
             data: serde_json::json!({"id": "d1"}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &dev_rm);
         assert!(dirty.swap(false, Ordering::AcqRel));
@@ -1062,15 +1089,19 @@ mod tests {
             seq: 7,
             ty: "invalidated".into(),
             data: serde_json::json!({"topic": "settings"}),
+            replay: false,
         };
         record_sse_frame_in(&dirty, &snap, false, &inv);
         assert!(dirty.swap(false, Ordering::AcqRel));
 
-        let cached = snap.lock().unwrap().clone().expect("cached snapshot");
+        let cached = latest_snapshot_event_from(&snap).expect("cached snapshot");
         assert_eq!(cached.seq, 6);
+        assert!(cached.replay, "cached snapshot replay must set replay=true");
         assert_eq!(cached.data["input"]["seat"], "remote");
         assert_eq!(cached.data["devices"].as_array().unwrap().len(), 1);
         assert_eq!(cached.data["devices"][0]["id"], "d2");
+        let cached_json = serde_json::to_value(&cached).unwrap();
+        assert_eq!(cached_json["replay"], true);
     }
 
     #[test]
@@ -1079,11 +1110,16 @@ mod tests {
             seq: 1,
             ty: "activity.changed".into(),
             data: serde_json::json!({"k": 1}),
+            replay: false,
         };
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["type"], "activity.changed");
         assert_eq!(v["seq"], 1);
         assert_eq!(v["data"]["k"], 1);
+        assert!(
+            v.get("replay").is_none(),
+            "live WireEvent must omit replay field"
+        );
     }
 
     /// SSE frame bytes as the daemon writes them (§4.3): id + event + data.

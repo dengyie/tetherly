@@ -49,6 +49,7 @@
     reconnectDaemon,
     restartDaemonService,
     takePendingNav,
+    type RestartDaemonResult,
   } from "./lib/shell/bridge";
   import { parsePhoneMirrorHash } from "./lib/remote/phoneMirror";
   import type { PairingDialPrefill } from "./lib/pairing";
@@ -432,22 +433,34 @@
     refreshImpl?.();
   }
 
-  async function handleRestartDaemon() {
-    if (restartingDaemon) return;
+  async function handleRestartDaemon(): Promise<RestartDaemonResult> {
+    if (restartingDaemon) {
+      return { ok: false, method: "busy", message: "正在重启后台服务，请稍候" };
+    }
     if (!isTauri()) {
-      pushToast("浏览器模式下无法直接重启本机 Daemon，请通过托盘或终端重启后重试", "info");
+      const res: RestartDaemonResult = {
+        ok: false,
+        method: "browser",
+        message: "浏览器模式下无法直接重启本机 Daemon，请通过托盘或终端重启后重试",
+      };
+      if (!isTrayPanel) {
+        pushToast(res.message, "info");
+      }
       refreshImpl?.();
-      return;
+      return res;
     }
     restartingDaemon = true;
     try {
       const res = await restartDaemonService();
       if (res.ok) {
-        pushToast("已发起重启后台服务，正在重连…", "success");
+        if (!isTrayPanel) {
+          pushToast("已发起重启后台服务，正在重连…", "success");
+        }
         refreshImpl?.();
-      } else {
+      } else if (!isTrayPanel) {
         pushToast(res.message || "重启后台服务失败", "error", 5000);
       }
+      return res;
     } finally {
       restartingDaemon = false;
     }
@@ -547,6 +560,8 @@
     let stopped = false;
     let sawRealSnapshot = false;
     let hydratedOnce = false;
+    let wasOffline = false;
+    let lastSnapshotEventId: number | null = null;
     let coreHydrateTimer: ReturnType<typeof setTimeout> | null = null;
     let updateProbeTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSectionsHydrateMs = 0;
@@ -595,6 +610,18 @@
     const requiredSections: readonly HydratedSection[] = targetSections ?? HYDRATED_SECTIONS;
     const allRequiredSectionsLoaded = () => requiredSections.every((sec) => loadedSections.has(sec));
 
+    const refreshRemoteSessionState = () => {
+      if (stopped || isTrayPanel) return;
+      void client
+        .remoteSession()
+        .then((rs) => {
+          if (!stopped && rs && typeof rs.active === "boolean") {
+            remoteSessionActive = rs.active;
+          }
+        })
+        .catch(() => {});
+    };
+
     const triggerHydration = (seq: number, needCore: boolean, force = false) => {
       const before = { ...changed };
       if (needCore && coreHydrateTimer === null) {
@@ -603,16 +630,7 @@
             const myCoreSeq = ++coreHydrateSeq;
             const beforeCore = { ...coreChanged };
             hydrationInFlight += 1;
-            if (!isTrayPanel) {
-              void client
-                .remoteSession()
-                .then((rs) => {
-                  if (!stopped && rs && typeof rs.active === "boolean") {
-                    remoteSessionActive = rs.active;
-                  }
-                })
-                .catch(() => {});
-            }
+            refreshRemoteSessionState();
             void hydrateCoreSnapshot(
               client,
               (slice) =>
@@ -726,12 +744,17 @@
             prev.name !== String(dev.name ?? "");
         }
 
+        const isCachedReplaySnapshot =
+          ev.type === "snapshot" &&
+          (ev.replay === true || (lastSnapshotEventId !== null && ev.id === lastSnapshotEventId));
         apply(ev);
-        if (ev.type === "snapshot") {
+        if (ev.type === "snapshot" && !isCachedReplaySnapshot) {
+          lastSnapshotEventId = ev.id;
           handledMirrorSessionIds.clear();
           mediaStates = {};
           lastTransferPhaseSig = "";
           lastTransferByteSig = "";
+          refreshRemoteSessionState();
         }
         if (!isTrayPanel && ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
           const diag = ev.data as { kind?: unknown; payload?: unknown };
@@ -860,7 +883,8 @@
             refreshOffers();
           }
         }
-        if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
+        const isFreshSnapshot = ev.type === "snapshot" && !isCachedReplaySnapshot;
+        if (isFreshSnapshot || sec === "transfers" || ev.type === "transfers.changed") {
           if (ev.type === "transfers.changed") {
             const list = transfers.transfers?.transfers ?? [];
             const phaseSig = `${transfers.transfers?.active_count ?? 0}:${transfers.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
@@ -884,7 +908,7 @@
             ? (ev.data as { topic?: unknown }).topic
             : undefined;
         if (
-          ev.type === "snapshot" ||
+          isFreshSnapshot ||
           sec === "activity" ||
           ev.type === "activity.changed" ||
           invalidTopic === "clipboard"
@@ -892,7 +916,7 @@
           activityTick += 1;
         }
         if (
-          ev.type === "snapshot" ||
+          isFreshSnapshot ||
           sec === "layout" ||
           ev.type === "layout.changed" ||
           deviceTopoChanged ||
@@ -900,14 +924,14 @@
         ) {
           layoutTick += 1;
         }
-        if (!isTrayPanel) {
+        if (!isTrayPanel && !isCachedReplaySnapshot) {
           nextSseUid += 1;
           sseEvents = [
             { uid: nextSseUid, id: ev.id, type: ev.type, tsMs: Date.now(), summary: summarizeEvent(ev.type, ev.data) },
             ...sseEvents.slice(0, 199),
           ];
         }
-        if (ev.type === "snapshot") {
+        if (ev.type === "snapshot" && (!isCachedReplaySnapshot || !hydratedOnce)) {
           sawRealSnapshot = true;
           if (coreHydrateTimer !== null) {
             clearTimeout(coreHydrateTimer);
@@ -925,6 +949,13 @@
         }
       },
       (st) => {
+        const recoveredFromOffline = wasOffline && st === "live";
+        if (st === "offline") {
+          wasOffline = true;
+          lastSnapshotEventId = null;
+        } else if (st === "live") {
+          wasOffline = false;
+        }
         currentLinkState = st;
         linkState.set(st);
         if (st === "live") {
@@ -932,7 +963,13 @@
         } else {
           lastSyncMs = 0;
         }
-        if ((st === "live" || st === "resyncing") && !hydratedOnce) {
+        if (recoveredFromOffline) {
+          hydratedOnce = true;
+          if (sawRealSnapshot) {
+            refreshRemoteSessionState();
+          }
+          triggerHydration(0, !sawRealSnapshot, true);
+        } else if ((st === "live" || st === "resyncing") && !hydratedOnce) {
           hydratedOnce = true;
           triggerHydration(0, !sawRealSnapshot);
         }

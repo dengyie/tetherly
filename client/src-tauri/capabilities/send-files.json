@@ -8,6 +8,7 @@
   ],
   "permissions": [
     "allow-stage-send-files",
+    "allow-unstage-send-files",
     "allow-pick-send-files"
   ]
 }

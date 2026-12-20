@@ -383,6 +383,18 @@ export async function stageSendFiles(paths: string[]): Promise<StagedSendFile[]>
   return Array.isArray(res) ? (res as StagedSendFile[]) : [];
 }
 
+/** Remove previously staged files inside `<data_dir>/send/ui/` after cancellation or unmount. */
+export async function unstageSendFiles(stagedRels: string[]): Promise<void> {
+  if (stagedRels.length === 0) return;
+  const bridge = getTauriBridge();
+  if (!bridge) return;
+  try {
+    await bridge.core.invoke<number>("unstage_send_files", { stagedRels });
+  } catch {
+    // Best-effort cleanup: ignore if already removed or window is closing.
+  }
+}
+
 export type ParsedNavTarget = {
   route: string;
   peer?: string;

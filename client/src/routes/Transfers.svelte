@@ -4,7 +4,7 @@
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
   import { listenFileDrops, type DropPosition } from "../lib/shelf";
-  import { pickSendFiles, stageSendFiles } from "../lib/shell/bridge";
+  import { pickSendFiles, stageSendFiles, unstageSendFiles } from "../lib/shell/bridge";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
@@ -159,7 +159,10 @@
     sending = true;
     try {
       const staged = await stageSendFiles(paths);
-      if (disposed) return false;
+      if (disposed) {
+        void unstageSendFiles(staged.map((item) => item.staged_rel));
+        return false;
+      }
       let okCount = 0;
       const errors: string[] = [];
       for (const item of staged) {
@@ -187,7 +190,7 @@
     } catch (e) {
       if (!disposed) {
         const raw = e instanceof Error ? e.message : String(e);
-        const msg = /allowlist/i.test(raw)
+        const msg = /not authorized by native drop|allowlist/i.test(raw)
           ? "出于安全策略限制，桌面端请点击「选择文件…」或直接将文件拖入此区域授权后再发送。"
           : raw;
         pushToast(msg, "error", 5500);
@@ -395,30 +398,41 @@
   bind:this={directSendZoneEl}
   data-testid="direct-send-dropzone"
 >
-  <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void submitDirectSend(); }}>
-    <span class="ic lg"><Icon name="send" size={15} /></span>
-    <select class="field" bind:value={sendPeer} aria-label="目标设备">
-      <option value="">自动（当前或唯一在线对端）</option>
-      {#each onlinePeers as d (d.id)}
-        <option value={d.id}>{d.alias || d.name}</option>
-      {/each}
-    </select>
-    <input class="input mono min-w-[200px] flex-1" bind:value={sendPath} placeholder="本机文件路径，例如 D:\Share\demo.zip" aria-label="本机文件路径" disabled={sending} />
-    {#if isTauri()}
+  {#if isTauri()}
+    <div class="row flex-wrap gap-2">
+      <span class="ic lg"><Icon name="send" size={15} /></span>
+      <select class="field" bind:value={sendPeer} aria-label="目标设备">
+        <option value="">自动（当前或唯一在线对端）</option>
+        {#each onlinePeers as d (d.id)}
+          <option value={d.id}>{d.alias || d.name}</option>
+        {/each}
+      </select>
       <button
         type="button"
-        class="btn btn-sm"
+        class="btn btn-sm btn-primary"
         data-testid="transfers-pick-files"
         disabled={sending}
         onclick={() => void pickAndSendLocalFiles()}
       >
         <Icon name="folder" size={12} />选择文件…
       </button>
-    {/if}
-    <button type="submit" class="btn btn-sm btn-primary" disabled={sending || !sendPath.trim()}>
-      <Icon name="send" size={12} />发送路径
-    </button>
-  </form>
+      <span class="text-xs text-[var(--muted)]">或直接将文件拖入此区域发送</span>
+    </div>
+  {:else}
+    <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void submitDirectSend(); }}>
+      <span class="ic lg"><Icon name="send" size={15} /></span>
+      <select class="field" bind:value={sendPeer} aria-label="目标设备">
+        <option value="">自动（当前或唯一在线对端）</option>
+        {#each onlinePeers as d (d.id)}
+          <option value={d.id}>{d.alias || d.name}</option>
+        {/each}
+      </select>
+      <input class="input mono min-w-[200px] flex-1" bind:value={sendPath} placeholder="本机文件路径，例如 D:\Share\demo.zip" aria-label="本机文件路径" disabled={sending} />
+      <button type="submit" class="btn btn-sm btn-primary" disabled={sending || !sendPath.trim()}>
+        <Icon name="send" size={12} />发送路径
+      </button>
+    </form>
+  {/if}
   <div class="border-t border-[var(--line-2)] p-3">
     <FileDropzone
       maxSizeMb={MAX_INLINE_TRANSFER_MB}

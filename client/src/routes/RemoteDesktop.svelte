@@ -243,6 +243,17 @@
     toolbarPointerTimer = setTimeout(() => {
       toolbarPointerTimer = null;
       toolbarPointerDown = false;
+      if (
+        typeof document !== "undefined" &&
+        document.activeElement !== canvasEl &&
+        document.activeElement !== imeInputEl
+      ) {
+        isImeComposing = false;
+        canvasFocused = false;
+        if (canControl) {
+          sendImmediate([{ kind: "release_all" }]);
+        }
+      }
     }, 120);
   }
   const MOUSE_BUTTON_MASKS = [1, 2, 4, 8, 16] as const;
@@ -266,10 +277,11 @@
   const wheelAcc = new WheelAccumulator(40, 10);
 
   const active = $derived(Boolean(status?.active));
+  const canControl = $derived(active && !viewOnly && status?.allow_control !== false);
   const inputQueue = new RemoteInputQueue({
     send: (events) => api.sendRemoteInput({ events }),
     isActive: () => active,
-    canSendMove: () => !viewOnly,
+    canSendMove: () => canControl,
   });
   const activePeerId = $derived(status?.active ? status.peer_id || selectedPeer : "");
   const activeSessionId = $derived(status?.active ? status.session_id ?? "" : "");
@@ -802,7 +814,9 @@
       },
       onTeardown: () => {
         clearInputQueueState();
-        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+        if (canControl) {
+          void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+        }
       },
     });
   });
@@ -862,6 +876,11 @@
     return () => {
       disposed = true;
       sessionEpoch += 1;
+      if (toolbarPointerTimer !== null) {
+        clearTimeout(toolbarPointerTimer);
+        toolbarPointerTimer = null;
+      }
+      fileDrop.dispose();
       if (untrack(() => isFullscreen)) {
         void exitFullscreen();
       }
@@ -894,7 +913,7 @@
         heldMouseButtons = 0;
         heldMousePointerId = null;
         lastMappedPt = null;
-        if (active) {
+        if (canControl) {
           sendImmediate([{ kind: "release_all" }]);
         }
       }
@@ -910,7 +929,7 @@
       heldMouseButtons = 0;
       heldMousePointerId = null;
       lastMappedPt = null;
-      if (active) {
+      if (canControl) {
         sendImmediate([{ kind: "release_all" }]);
       }
     };
@@ -1397,13 +1416,13 @@
     } finally {
       releasingCaptureOnUp = false;
     }
-    if (active && !viewOnly) {
+    if (canControl) {
       sendImmediate([{ kind: "release_all" }]);
     }
   }
 
   function onWheel(e: WheelEvent) {
-    if (!active || viewOnly) return;
+    if (!canControl) return;
     e.preventDefault();
     const delta = wheelAcc.push(e.deltaX, e.deltaY, e.deltaMode);
     if (delta) {
@@ -1578,12 +1597,13 @@
     heldMouseButtons = 0;
     heldMousePointerId = null;
     lastMappedPt = null;
-    if (active && !viewOnly) {
+    if (canControl) {
       sendImmediate([{ kind: "release_all" }]);
     }
   }
 
   function toggleViewOnly(next: boolean) {
+    const wasControllable = canControl;
     viewOnly = next;
     if (next) {
       heldMouseButtons = 0;
@@ -1591,9 +1611,17 @@
       lastMappedPt = null;
       panState = null;
       panDidDrag = false;
-      if (active) {
+      if (wasControllable) {
         sendImmediate([{ kind: "release_all" }]);
       }
+    }
+  }
+
+  function toggleKeyboardEnabled(next: boolean) {
+    const wasEnabled = keyboardEnabled;
+    keyboardEnabled = next;
+    if (wasEnabled && !next && canControl) {
+      sendImmediate([{ kind: "release_all" }]);
     }
   }
 
@@ -1734,7 +1762,9 @@
     keymap = nextKeymap;
     if (!active) return;
     await withToast(async () => {
-      await api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      if (canControl) {
+        await api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      }
       if (disposed || mut !== mutationSeq) return;
       const nextStatus = await api.patchRemotePreset({ keymap: nextKeymap });
       if (disposed) return;
@@ -1750,7 +1780,7 @@
       showFsHud();
     } else {
       clearFsHudTimer();
-      if (active && !viewOnly) {
+      if (canControl) {
         sendImmediate([{ kind: "release_all" }]);
       }
     }
@@ -1839,7 +1869,7 @@
     }
     isFullscreen = false;
     clearFsHudTimer();
-    if (active && !viewOnly) {
+    if (canControl) {
       sendImmediate([{ kind: "release_all" }]);
     }
     queueMicrotask(() => focusStageInput());
@@ -2439,7 +2469,7 @@
 
         <div class="flex flex-wrap items-center gap-2">
           <label class="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--fg-2)]">
-            <Switch checked={keyboardEnabled} label="转发键盘输入" onchange={(v) => (keyboardEnabled = v)} />
+            <Switch checked={keyboardEnabled} label="转发键盘输入" onchange={toggleKeyboardEnabled} />
             <span>键盘转发</span>
           </label>
 
@@ -2579,7 +2609,10 @@
               type="button"
               class="btn btn-sm"
               title="向远端发送全键抬起事件，防止组合键粘滞"
-              onclick={() => sendImmediate([{ kind: "release_all" }])}
+              disabled={!canControl}
+              onclick={() => {
+                if (canControl) sendImmediate([{ kind: "release_all" }]);
+              }}
             >
               <Icon name="keyboard" size={12} />释放全部按键
             </button>
@@ -2895,7 +2928,10 @@
           <button
             type="button"
             class="btn btn-sm bg-white/10 text-white hover:bg-white/20"
-            onclick={() => sendImmediate([{ kind: "release_all" }])}
+            disabled={!canControl}
+            onclick={() => {
+              if (canControl) sendImmediate([{ kind: "release_all" }]);
+            }}
           >
             <Icon name="keyboard" size={11} />释放全部按键
           </button>

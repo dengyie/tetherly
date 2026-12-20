@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-unstage-send-files"
+description = "Enables the unstage_send_files command without any pre-configured scope."
+commands.allow = ["unstage_send_files"]
+
+[[permission]]
+identifier = "deny-unstage-send-files"
+description = "Denies the unstage_send_files command without any pre-configured scope."
+commands.deny = ["unstage_send_files"]

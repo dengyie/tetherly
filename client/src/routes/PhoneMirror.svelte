@@ -149,6 +149,15 @@
     toolbarPointerTimer = setTimeout(() => {
       toolbarPointerTimer = null;
       toolbarPointerDown = false;
+      if (
+        typeof document !== "undefined" &&
+        document.activeElement !== canvasEl &&
+        document.activeElement !== imeInputEl
+      ) {
+        isImeComposing = false;
+        canvasFocused = false;
+        releaseInputOnFocusLoss();
+      }
     }, 120);
   }
 
@@ -1131,14 +1140,29 @@
     }
   }
 
+  function toggleTouchMode() {
+    if (readOnly) return;
+    releaseStalePress(false);
+    touchMode = !touchMode;
+  }
+
   async function closeMirror() {
     sessionEpoch += 1;
     autoClosing = true;
+    const curStatus = status;
+    const curTargetPeerId = targetPeerId.trim();
+    const isAirPlayPeer = isAirPlay || curTargetPeerId === "airplay" || curStatus?.peer_id === "airplay";
+    const shouldStop =
+      !isAirPlayPeer &&
+      Boolean(curStatus?.active) &&
+      (!curTargetPeerId || curStatus?.peer_id === curTargetPeerId);
     releaseCanvasAndDecoder();
-    try {
-      await api.stopRemoteSession({ reason: "user closed mirror" });
-    } catch {
-      // ignore if session already closed
+    if (shouldStop) {
+      try {
+        await api.stopRemoteSession({ reason: "user closed mirror" });
+      } catch {
+        // ignore if session already closed
+      }
     }
     await closePhoneMirrorWindow();
   }
@@ -1212,7 +1236,7 @@
       },
       onTeardown: () => {
         clearInputQueueState();
-        if (status?.allow_control !== false) {
+        if (canControl) {
           void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
         }
       },
@@ -1615,6 +1639,7 @@
       disposed = true;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       if (toolbarPointerTimer !== null) clearTimeout(toolbarPointerTimer);
+      fileDrop.dispose();
       pinchCoalescer.dispose();
       headerRo?.disconnect();
       unlistenMirrorPeer?.();
@@ -1802,7 +1827,7 @@
           aria-label="切换触控/鼠标模式"
           aria-pressed={touchMode && !readOnly}
           disabled={readOnly}
-          onclick={() => (touchMode = !touchMode)}
+          onclick={toggleTouchMode}
         >
           <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
         </button>
@@ -2067,7 +2092,7 @@
                     class="btn btn-sm flex-1 {touchMode && !readOnly ? 'btn-primary' : ''}"
                     aria-label="切换触控/鼠标模式"
                     disabled={readOnly}
-                    onclick={() => (touchMode = !touchMode)}
+                    onclick={toggleTouchMode}
                   >
                     <Icon name={touchMode ? "smartphone" : "mouse"} size={12} />{touchMode ? "直触" : "鼠标"}
                   </button>

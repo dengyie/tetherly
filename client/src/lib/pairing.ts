@@ -9,9 +9,70 @@ export type PairingDialPrefill = {
   device_id?: string;
 };
 
+export type ParsedPairingUri = {
+  targets: string[];
+  primaryTarget: string;
+  addrs?: string;
+  port?: string;
+  pin?: string;
+  name?: string;
+  relay?: string;
+  device_id?: string;
+};
+
+/**
+ * Parse a pasted `tetherly://pair?...` or `tetherly://dial?...` URI into
+ * ordered dial candidates (`addrs` + `port` + `device_id` fallback), optional
+ * `pin`, `name`, and `relay`. Returns `null` for regular host/IP/peer inputs.
+ */
+export function parsePairingUri(raw: string): ParsedPairingUri | null {
+  const trimmed = raw.trim();
+  if (!/^tetherly:\/\//i.test(trimmed)) return null;
+  const withoutScheme = trimmed.replace(/^tetherly:\/\//i, "").split("#")[0];
+  const qIdx = withoutScheme.indexOf("?");
+  const pathPart = (qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme).replace(/^\/+/, "");
+  const head = (pathPart.split("/")[0] ?? "").toLowerCase();
+  if (head !== "pair" && head !== "dial" && head !== "pair-dial") return null;
+  const params = new URLSearchParams(qIdx >= 0 ? withoutScheme.slice(qIdx + 1) : "");
+  const addrs = params.get("addrs")?.trim() || undefined;
+  const port = params.get("port")?.trim() || undefined;
+  const pin = params.get("pin")?.trim().replace(/\s+/g, "") || undefined;
+  const name = params.get("name")?.trim() || undefined;
+  const relay = params.get("relay")?.trim() || undefined;
+  const device_id = params.get("device_id")?.trim() || undefined;
+  const targets = parsePairDialTargets(addrs, port, device_id);
+  const primaryTarget = targets[0] ?? "";
+  if (!primaryTarget && !pin && !device_id) return null;
+  return {
+    targets,
+    primaryTarget,
+    ...(addrs ? { addrs } : {}),
+    ...(port ? { port } : {}),
+    ...(pin ? { pin } : {}),
+    ...(name ? { name } : {}),
+    ...(relay ? { relay } : {}),
+    ...(device_id ? { device_id } : {}),
+  };
+}
+
 export function normalizeDialRequest(rawTarget: string, rawPin: string): DialRequest {
-  const t = rawTarget.trim();
+  const parsedUri = parsePairingUri(rawTarget);
   const cleanedPin = rawPin.replace(/\s+/g, "");
+  if (parsedUri) {
+    const pin = cleanedPin.length > 0 ? cleanedPin : (parsedUri.pin ?? null);
+    const t = (parsedUri.primaryTarget || parsedUri.device_id || "").trim();
+    if (!t) {
+      return { addr: null, peer: "", pin };
+    }
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(t)) {
+      return { addr: `${t}:45717`, peer: null, pin };
+    }
+    if (t.includes(":")) {
+      return { addr: t, peer: null, pin };
+    }
+    return { addr: null, peer: t, pin };
+  }
+  const t = rawTarget.trim();
   const pin = cleanedPin.length > 0 ? cleanedPin : null;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(t)) {
     return { addr: `${t}:45717`, peer: null, pin };

@@ -44,18 +44,21 @@ pub const MENU_RECONNECT: &str = "reconnect-daemon";
 pub const MENU_RESTART_DAEMON: &str = "restart-daemon";
 pub const MENU_QUIT: &str = "quit";
 
-/// Payload channel the tray uses to tell the app "user clicked pause/resume".
-pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
-/// Payload channel the tray uses to tell the app "user clicked reclaim keyboard/mouse".
-pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
-/// Payload channel the tray uses to tell the app "user clicked lock/unlock local input".
-pub const LOCK_INPUT_REQUEST: &str = "tetherly://lock-input";
-/// Payload channel the tray uses to tell the app "user clicked sync clipboard".
+/// Action invoked directly from the native OS tray context menu.
+/// Dispatched in-process in Rust instead of via unscoped global Tauri events so
+/// WebViews (like `"phone-mirror"`) cannot forge privileged tray actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuAction {
+    ToggleShare,
+    LockInput,
+    ReclaimInput,
+    SyncClip,
+    ReconnectDaemon,
+    RestartDaemon,
+}
+
+/// Notification channel emitted to `"main"` when a native tray clipboard sync succeeds.
 pub const SYNC_CLIP_REQUEST: &str = "tetherly://sync-clip";
-/// Payload channel the tray uses to tell the app "user clicked reconnect daemon".
-pub const RECONNECT_REQUEST: &str = "tetherly://reconnect-daemon";
-/// Payload channel the tray uses to tell the app "user clicked restart daemon service".
-pub const RESTART_DAEMON_REQUEST: &str = "tetherly://restart-daemon";
 /// Event emitted when a native tray action fails.
 pub const TRAY_ERROR_CHANNEL: &str = "tetherly://tray-error";
 /// Synthetic visibility signal pushed to a window on show/hide so WebView2 &
@@ -392,8 +395,12 @@ pub struct TrayUi<R: Runtime> {
 
 impl<R: Runtime> TrayUi<R> {
     /// Build the tray with the menu and icon set; initial state is offline
-    /// until the first snapshot lands.
-    pub fn build(app: &AppHandle<R>) -> tauri::Result<Self> {
+    /// until the first snapshot lands. Native menu actions invoke `on_menu_action`
+    /// directly in Rust rather than broadcasting unscoped global Tauri events.
+    pub fn build<F>(app: &AppHandle<R>, on_menu_action: F) -> tauri::Result<Self>
+    where
+        F: Fn(&AppHandle<R>, TrayMenuAction) + Send + Sync + 'static,
+    {
         let init_menu = TrayMenuState::for_state(TrayState::Offline, false);
         let status = MenuItem::with_id(app, "status", "daemon 未连接", false, None::<&str>)?;
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
@@ -482,22 +489,22 @@ impl<R: Runtime> TrayUi<R> {
             .menu(&menu)
             .show_menu_on_left_click(false)
             .tooltip(TrayState::Offline.tooltip(None))
-            .on_menu_event(|app, event| {
+            .on_menu_event(move |app, event| {
                 let id = event.id();
                 if id == MENU_PANEL {
                     show_panel_on_primary(app);
                 } else if id == MENU_LOCK_INPUT {
-                    let _ = app.emit(LOCK_INPUT_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::LockInput);
                 } else if id == MENU_RECLAIM {
-                    let _ = app.emit(RECLAIM_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::ReclaimInput);
                 } else if id == MENU_SYNC_CLIP {
-                    let _ = app.emit(SYNC_CLIP_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::SyncClip);
                 } else if id == MENU_TOGGLE {
-                    let _ = app.emit(TOGGLE_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::ToggleShare);
                 } else if id == MENU_RECONNECT {
-                    let _ = app.emit(RECONNECT_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::ReconnectDaemon);
                 } else if id == MENU_RESTART_DAEMON {
-                    let _ = app.emit(RESTART_DAEMON_REQUEST, ());
+                    on_menu_action(app, TrayMenuAction::RestartDaemon);
                 } else if id == MENU_OPEN {
                     hide_tray_panel(app);
                     show_main_window(app, None);
