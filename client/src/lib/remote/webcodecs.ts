@@ -130,12 +130,16 @@ export type WebCodecsFrameInfo = {
   timestampUs: number;
 };
 
+export type NeedKeyframeOptions = {
+  immediate?: boolean;
+};
+
 export type WebCodecsH264PlayerOptions = {
   canvas: HTMLCanvasElement;
   codec?: string;
   onFrame?: (info: WebCodecsFrameInfo) => void;
   onError?: (err: Error) => void;
-  onNeedKeyframe?: () => void;
+  onNeedKeyframe?: (opts?: NeedKeyframeOptions) => void;
 };
 
 /**
@@ -149,7 +153,7 @@ export class WebCodecsH264Player {
   private readonly defaultCodec: string;
   private readonly onFrame?: (info: WebCodecsFrameInfo) => void;
   private readonly onError?: (err: Error) => void;
-  private readonly onNeedKeyframe?: () => void;
+  private readonly onNeedKeyframe?: (opts?: NeedKeyframeOptions) => void;
 
   private decoder: VideoDecoder | null = null;
   private configuredCodec: string | null = null;
@@ -392,7 +396,7 @@ export class WebCodecsH264Player {
           if (res?.supported) {
             this.hardwareAcceleration = "prefer-software";
             this.waitingForKeyframe = true;
-            this.onNeedKeyframe?.();
+            this.onNeedKeyframe?.({ immediate: true });
           } else {
             this.failed = true;
             this.closeDecoder();

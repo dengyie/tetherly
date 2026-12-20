@@ -92,7 +92,7 @@
   import { onMount, untrack } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
   import { isTauri, listenTrayShown } from "../lib/transport/tauri";
-  import { reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
+  import { reconnectDaemon, restartDaemonService, type LinkDetail, type RestartDaemonResult } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
   import { brandLogo, brandName } from "../lib/brand";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
@@ -130,7 +130,7 @@
     onRefresh?: () => void;
     onOffersChanged?: () => void;
     onReconnect?: () => void | Promise<void>;
-    onRestartDaemon?: () => void | Promise<void>;
+    onRestartDaemon?: () => void | RestartDaemonResult | Promise<void | RestartDaemonResult>;
     onSystemRenamed?: (name: string) => void;
     onDeviceUpdated?: (d: Device) => void;
   } = $props();
@@ -207,7 +207,7 @@
   let trayPairBaselineIds = $state(new Set<string>());
 
   const trayPinActive = $derived(pairing.pairing?.pin_active === true);
-  const effectiveTrayPinActive = $derived(trayPinActive || Boolean(trayPin));
+  const effectiveTrayPinActive = $derived((trayPinActive && trayPinRemaining > 0) || Boolean(trayPin));
   const trayQrContainsRelayToken = $derived(pairUriContainsRelayToken(trayPinGrant?.pair_uri));
 
   const trayQrSvg = $derived.by(() => {
@@ -298,7 +298,13 @@
   $effect(() => {
     if (!trayCountingDown) return;
     const id = setInterval(() => {
-      trayPinRemaining = Math.max(0, trayPinRemaining - 1);
+      const next = Math.max(0, trayPinRemaining - 1);
+      trayPinRemaining = next;
+      if (next === 0) {
+        trayPin = "";
+        trayPinGrant = null;
+        reportHeight();
+      }
     }, 1000);
     return () => clearInterval(id);
   });
@@ -552,21 +558,22 @@
     restartingDaemon = true;
     actionError = null;
     try {
-      if (onRestartDaemon) {
-        await onRestartDaemon();
-      } else {
-        const res = await restartDaemonService();
+      const res = onRestartDaemon ? await onRestartDaemon() : await restartDaemonService();
+      if (res && typeof res === "object" && "ok" in res) {
         if (res.ok) {
-          onRefresh?.();
+          if (!onRestartDaemon) onRefresh?.();
           showStatus("已拉起后台服务，正在重连…");
         } else {
           actionError = res.message || "重启后台服务失败";
         }
+      } else if (!onRestartDaemon) {
+        showStatus("已拉起后台服务，正在重连…");
       }
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
       restartingDaemon = false;
+      reportHeight();
     }
   }
 

@@ -1672,4 +1672,75 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("gates release_all on canControl in viewOnly, releases keys on keyboardEnabled toggle off, and releases modifiers after 120ms toolbar focus drift", async () => {
+    vi.useFakeTimers();
+    try {
+      stubCanvas2D();
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") return makeSession();
+        if (method === "GET" && path === "/api/v1/screen/displays") {
+          return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+        }
+        return { ok: true, sent: 1 };
+      });
+      t.setLinkState("live");
+
+      const releaseAllCount = (fromIdx: number) =>
+        t.calls
+          .slice(fromIdx)
+          .filter(
+            (c) =>
+              c.path === "/api/v1/remote/session/input" &&
+              JSON.stringify(c.body).includes("release_all"),
+          ).length;
+
+      const { container, unmount } = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(t), transport: t },
+      });
+      await vi.advanceTimersByTimeAsync(30);
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(canvas).toBeTruthy();
+
+      // 1) Toggling keyboardEnabled true -> false emits release_all while controllable.
+      const beforeKbOff = t.calls.length;
+      await fireEvent.click(screen.getByRole("switch", { name: "转发键盘输入" }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(releaseAllCount(beforeKbOff)).toBe(1);
+      // Toggling false -> true does NOT emit release_all.
+      const beforeKbOn = t.calls.length;
+      await fireEvent.click(screen.getByRole("switch", { name: "转发键盘输入" }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(releaseAllCount(beforeKbOn)).toBe(0);
+
+      // 2) Clicking toolbar button moves focus away from canvas/imeInput -> suppressed immediately, released at 120ms.
+      canvas.focus();
+      const tuneBtn = screen.getByRole("button", { name: "画质微调" });
+      const beforeToolbar = t.calls.length;
+      await fireEvent.pointerDown(tuneBtn);
+      tuneBtn.focus();
+      await fireEvent.focusOut(canvas, { relatedTarget: null });
+      expect(releaseAllCount(beforeToolbar)).toBe(0);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(releaseAllCount(beforeToolbar)).toBe(1);
+
+      // 3) Entering viewOnly emits one-time release_all; subsequent blur, hidden, and teardown send ZERO release_all.
+      const beforeViewOnly = t.calls.length;
+      await fireEvent.click(screen.getByRole("switch", { name: "仅观看" }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(releaseAllCount(beforeViewOnly)).toBe(1);
+
+      const afterViewOnly = t.calls.length;
+      await fireEvent.blur(window);
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      await fireEvent(document, new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(150);
+      unmount();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(releaseAllCount(afterViewOnly)).toBe(0);
+    } finally {
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      vi.useRealTimers();
+    }
+  });
 });

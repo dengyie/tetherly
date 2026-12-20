@@ -77,14 +77,13 @@ pub fn should_stop_session_for_mirror_close(
         .map(str::trim)
         .unwrap_or("");
     let mirror_peer = mirror_peer.trim();
-    if !mirror_peer.is_empty() {
-        if active_peer == "airplay" && mirror_peer != "airplay" {
-            return false;
-        }
-        return active_peer == mirror_peer;
-    }
-    if active_peer == "airplay" {
+    // AirPlay sessions share the daemon's uxplay receiver lifecycle; closing the
+    // floating mirror window must not stop the receiver via stop_session.
+    if active_peer == "airplay" || mirror_peer == "airplay" {
         return false;
+    }
+    if !mirror_peer.is_empty() {
+        return active_peer == mirror_peer;
     }
     let platform = session
         .get("peer_platform")
@@ -718,13 +717,21 @@ mod tests {
             "android-1",
             &serde_json::json!({ "active": false, "peer_id": "android-1" })
         ));
-        assert!(should_stop_session_for_mirror_close(
+        assert!(!should_stop_session_for_mirror_close(
             "airplay",
             &serde_json::json!({ "active": true, "peer_id": "airplay", "peer_platform": "ios" })
         ));
         assert!(!should_stop_session_for_mirror_close(
             "",
             &serde_json::json!({ "active": true, "peer_id": "airplay", "peer_platform": "ios" })
+        ));
+        assert!(!should_stop_session_for_mirror_close(
+            "",
+            &serde_json::json!({ "active": true, "peer_id": "desktop-1", "peer_platform": "windows" })
+        ));
+        assert!(should_stop_session_for_mirror_close(
+            "",
+            &serde_json::json!({ "active": true, "peer_id": "android-1", "peer_platform": "android" })
         ));
     }
 }

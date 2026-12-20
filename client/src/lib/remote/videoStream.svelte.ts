@@ -72,6 +72,7 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
   let freezeEpoch = 0;
   let freezeKeyframeInFlight = false;
   let lastFrameAtMs = 0;
+  let pumpStartedAtMs = 0;
   let activeWcPlayer: WebCodecsH264Player | null = null;
   let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
 
@@ -110,6 +111,7 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     frameHeight = 0;
     measuredFps = 0;
     lastFrameAtMs = 0;
+    pumpStartedAtMs = 0;
     resetFreezeState();
     imageDataCache = null;
     if (options?.resetWebcodecsFallback) {
@@ -167,7 +169,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     const maxRetries = watchOpts?.maxRetries ?? 5;
     const id = setInterval(() => {
       const now = Date.now();
-      if (lastFrameAtMs > 0 && now - lastFrameAtMs > thresholdMs) {
+      const baselineMs = lastFrameAtMs > 0 ? lastFrameAtMs : pumpStartedAtMs;
+      if (baselineMs > 0 && now - baselineMs > thresholdMs) {
         measuredFps = 0;
         frameFreezeRecovering = true;
         if (
@@ -293,6 +296,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     const api = opts.getApi();
     const ctrl = new AbortController();
     let cancelled = false;
+    const myPumpStart = Date.now();
+    pumpStartedAtMs = myPumpStart;
 
     if (pumpOpts.useH264) {
       decoderMode = "HW/WebCodecs";
@@ -300,13 +305,36 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
       let wcCount = 0;
       let wcWindowStart = performance.now();
       let lastKeyframeReqAt = -Infinity;
+      let keyframeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const triggerDebouncedKeyframe = () => {
+      const clearKeyframeDebounce = () => {
+        if (keyframeDebounceTimer !== null) {
+          clearTimeout(keyframeDebounceTimer);
+          keyframeDebounceTimer = null;
+        }
+      };
+
+      const fireKeyframeNow = () => {
+        clearKeyframeDebounce();
         if (cancelled || !pumpOpts.isActive()) return;
-        const t = performance.now();
-        if (t - lastKeyframeReqAt < 500) return;
-        lastKeyframeReqAt = t;
+        lastKeyframeReqAt = performance.now();
         void api.screenKeyframe().catch(() => {});
+      };
+
+      const triggerDebouncedKeyframe = (kfOpts?: { immediate?: boolean }) => {
+        if (cancelled || !pumpOpts.isActive()) return;
+        const elapsed = performance.now() - lastKeyframeReqAt;
+        if (kfOpts?.immediate || elapsed >= 500) {
+          fireKeyframeNow();
+          return;
+        }
+        if (keyframeDebounceTimer === null) {
+          const waitMs = Math.max(0, 500 - elapsed);
+          keyframeDebounceTimer = setTimeout(() => {
+            keyframeDebounceTimer = null;
+            fireKeyframeNow();
+          }, waitMs);
+        }
       };
 
       const player = new WebCodecsH264Player({
@@ -366,6 +394,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
 
       return () => {
         cancelled = true;
+        clearKeyframeDebounce();
+        if (pumpStartedAtMs === myPumpStart) pumpStartedAtMs = 0;
         ctrl.abort();
         if (activeWcPlayer === player) activeWcPlayer = null;
         player.dispose();
@@ -408,6 +438,7 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
 
     return () => {
       cancelled = true;
+      if (pumpStartedAtMs === myPumpStart) pumpStartedAtMs = 0;
       ctrl.abort();
       imageDataCache = null;
       pumpOpts.onTeardown?.();

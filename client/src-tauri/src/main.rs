@@ -23,7 +23,7 @@ pub mod trayui;
 #[cfg(windows)]
 mod traywin;
 
-use tauri::{AppHandle, Emitter, Listener, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::trayui::TrayUi;
 
@@ -33,12 +33,6 @@ static MAIN_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 fn sync_fullscreen_flag(flag: &std::sync::atomic::AtomicBool, next: bool) -> bool {
     flag.swap(next, std::sync::atomic::Ordering::SeqCst) != next
-}
-
-/// Wire constant shared with the SPA (client/src/lib/transport/traybridge.ts):
-/// the tray panel window emits its actions on this channel.
-pub mod traybridge {
-    pub const TRAY_ACTION_CHANNEL: &str = "tetherly://tray-action";
 }
 
 /// The embedded tray glyph ([`tray::GLYPH`]); the runtime tints it per state.
@@ -703,6 +697,89 @@ async fn stage_send_files(
     }
     let stage_dir = token::daemon_data_dir().join("send").join("ui");
     stage_send_files_with_allowlist_into(&stage_dir, &allowlist, &paths).await
+}
+
+const MAX_UNSTAGE_FILES: usize = 256;
+
+fn validate_staged_rel_name(raw: &str) -> Result<&str, String> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains(['/', '\\', ':', '\0'])
+        || clean.chars().any(char::is_control)
+    {
+        return Err(format!("invalid staged filename: {raw}"));
+    }
+    let mut comps = std::path::Path::new(clean).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(clean),
+        _ => Err(format!("invalid staged filename: {raw}")),
+    }
+}
+
+fn unstage_send_files_from(
+    stage_dir: &std::path::Path,
+    staged_rels: &[String],
+) -> Result<usize, String> {
+    if staged_rels.is_empty() {
+        return Ok(0);
+    }
+    if staged_rels.len() > MAX_UNSTAGE_FILES {
+        return Err(format!(
+            "too many staged files to remove (max {MAX_UNSTAGE_FILES})"
+        ));
+    }
+    let validated: Vec<&str> = staged_rels
+        .iter()
+        .map(|s| validate_staged_rel_name(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !stage_dir.exists() {
+        return Ok(0);
+    }
+    let canon_dir =
+        std::fs::canonicalize(stage_dir).map_err(|e| format!("stage dir unavailable: {e}"))?;
+    let mut removed = 0usize;
+    for rel in validated {
+        let candidate = canon_dir.join(rel);
+        let meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("inspect staged file {rel}: {e}")),
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(format!(
+                "staged path must be a regular non-symlink file: {rel}"
+            ));
+        }
+        let canon_file = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("resolve staged file {rel}: {e}"))?;
+        if canon_file.parent() != Some(canon_dir.as_path()) || !canon_file.starts_with(&canon_dir) {
+            return Err(format!("staged path escapes staging directory: {rel}"));
+        }
+        match std::fs::remove_file(&canon_file) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove staged file {rel}: {e}")),
+        }
+    }
+    Ok(removed)
+}
+
+/// Remove previously staged files inside `<data_dir>/send/ui/` when the user
+/// cancels a transfer or the component unmounts after staging.
+#[tauri::command]
+async fn unstage_send_files(
+    window: tauri::WebviewWindow,
+    staged_rels: Vec<String>,
+) -> Result<usize, String> {
+    if !matches!(window.label(), trayui::MAIN_LABEL | mirrorwin::MIRROR_LABEL) {
+        return Err("unstage_send_files is only permitted from main or phone-mirror".into());
+    }
+    let stage_dir = token::daemon_data_dir().join("send").join("ui");
+    tokio::task::spawn_blocking(move || unstage_send_files_from(&stage_dir, &staged_rels))
+        .await
+        .map_err(|e| format!("unstage task failed: {e}"))?
 }
 
 const MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
@@ -1371,11 +1448,209 @@ async fn restart_daemon_service_inner(
 
 #[tauri::command]
 async fn restart_daemon_service(
+    window: tauri::WebviewWindow,
     daemon: State<'_, Daemon>,
     events: State<'_, std::sync::Arc<events::LinkStateCell>>,
     reconnect: State<'_, std::sync::Arc<events::ReconnectSignal>>,
 ) -> Result<serde_json::Value, String> {
+    if !matches!(
+        window.label(),
+        trayui::MAIN_LABEL | trayui::TRAY_PANEL_LABEL
+    ) {
+        return Err("restart_daemon_service is only permitted from main or tray-panel".into());
+    }
     Ok(restart_daemon_service_inner(&daemon, &events, &reconnect).await)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct TrayPanelAction {
+    action: String,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    peer: Option<String>,
+    #[serde(default)]
+    height: Option<f64>,
+}
+
+/// Scoped command replacing the unscoped global `tetherly://tray-action` event
+/// listener. Strictly restricted to `"tray-panel"` via both Tauri capability
+/// ACL (`capabilities/tray-only.json`) and runtime label verification.
+#[tauri::command]
+fn tray_panel_action(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    payload: TrayPanelAction,
+) -> Result<(), String> {
+    if window.label() != trayui::TRAY_PANEL_LABEL {
+        return Err("tray_panel_action is only permitted from tray-panel".into());
+    }
+    match payload.action.as_str() {
+        "open-main" => {
+            let nav = payload.route.and_then(|route| {
+                let trimmed = route.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trayui::PendingNav {
+                        route: trimmed.to_string(),
+                        peer: payload.peer.filter(|p| !p.trim().is_empty()),
+                    })
+                }
+            });
+            trayui::hide_tray_panel(&app);
+            trayui::show_main_window(&app, nav);
+        }
+        "close" => trayui::hide_tray_panel(&app),
+        "quit" => app.exit(0),
+        "resize" => {
+            if let Some(h) = payload.height.filter(|h| h.is_finite()) {
+                trayui::resize_panel(&app, h);
+            }
+        }
+        "toggled" | "error" => {}
+        other => return Err(format!("unsupported tray action: {other}")),
+    }
+    Ok(())
+}
+
+fn handle_tray_menu_action(app: &AppHandle, action: trayui::TrayMenuAction) {
+    match action {
+        trayui::TrayMenuAction::ToggleShare => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = app.state::<Daemon>();
+                let current = match d.request("GET", "/api/v1/settings", None).await {
+                    Ok(r) if r.status == 200 => r.body,
+                    Ok(r) => {
+                        trayui::report_tray_action_failure(
+                            &app,
+                            "切换共享状态",
+                            &format!("读取设置返回 HTTP {}", r.status),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        trayui::report_tray_action_failure(&app, "切换共享状态", &e.to_string());
+                        return;
+                    }
+                };
+                let on = current["general"]["advertise"].as_bool().unwrap_or(true);
+                let patch = serde_json::json!({"advertise": !on});
+                match d.request("PATCH", "/api/v1/settings", Some(&patch)).await {
+                    Ok(r) if r.status < 300 => {
+                        tracing::info!("tray toggle: advertise -> {}", !on);
+                    }
+                    Ok(r) => {
+                        trayui::report_tray_action_failure(
+                            &app,
+                            "切换共享状态",
+                            &format!("更新设置返回 HTTP {}", r.status),
+                        );
+                    }
+                    Err(e) => {
+                        trayui::report_tray_action_failure(&app, "切换共享状态", &e.to_string());
+                    }
+                }
+            });
+        }
+        trayui::TrayMenuAction::LockInput => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = app.state::<Daemon>();
+                match d
+                    .request(
+                        "POST",
+                        "/api/v1/input/lock",
+                        Some(&serde_json::json!({ "toggle": true })),
+                    )
+                    .await
+                {
+                    Ok(r) if r.status < 300 => tracing::info!("tray lock-input toggled"),
+                    Ok(r) => trayui::report_tray_action_failure(
+                        &app,
+                        "切换键鼠锁定",
+                        &format!("HTTP {}", r.status),
+                    ),
+                    Err(e) => {
+                        trayui::report_tray_action_failure(&app, "切换键鼠锁定", &e.to_string());
+                    }
+                }
+            });
+        }
+        trayui::TrayMenuAction::ReclaimInput => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = app.state::<Daemon>();
+                match d
+                    .request(
+                        "POST",
+                        "/api/v1/input/release",
+                        Some(&serde_json::json!({})),
+                    )
+                    .await
+                {
+                    Ok(r) if r.status < 300 => tracing::info!("tray reclaim: released input"),
+                    Ok(r) => trayui::report_tray_action_failure(
+                        &app,
+                        "收回键鼠",
+                        &format!("HTTP {}", r.status),
+                    ),
+                    Err(e) => {
+                        trayui::report_tray_action_failure(&app, "收回键鼠", &e.to_string());
+                    }
+                }
+            });
+        }
+        trayui::TrayMenuAction::SyncClip => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = app.state::<Daemon>();
+                match d
+                    .request("POST", "/api/v1/clip/sync", Some(&serde_json::json!({})))
+                    .await
+                {
+                    Ok(r) if r.status < 300 => {
+                        tracing::info!("tray sync clip: synced clipboard");
+                        let _ = app.emit_to(trayui::MAIN_LABEL, trayui::SYNC_CLIP_REQUEST, ());
+                    }
+                    Ok(r) => trayui::report_tray_action_failure(
+                        &app,
+                        "同步剪贴板",
+                        &format!("HTTP {}", r.status),
+                    ),
+                    Err(e) => {
+                        trayui::report_tray_action_failure(&app, "同步剪贴板", &e.to_string());
+                    }
+                }
+            });
+        }
+        trayui::TrayMenuAction::ReconnectDaemon => {
+            let d = app.state::<Daemon>();
+            let ev = app.state::<std::sync::Arc<events::LinkStateCell>>();
+            let n = app.state::<std::sync::Arc<events::ReconnectSignal>>();
+            let detail = trigger_reconnect(&d, &ev, &n);
+            tracing::info!(state = %detail.state, "tray menu: reconnect daemon triggered");
+        }
+        trayui::TrayMenuAction::RestartDaemon => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = app.state::<Daemon>();
+                let ev = app.state::<std::sync::Arc<events::LinkStateCell>>();
+                let n = app.state::<std::sync::Arc<events::ReconnectSignal>>();
+                let res = restart_daemon_service_inner(&d, &ev, &n).await;
+                if res["ok"].as_bool() == Some(true) {
+                    tracing::info!(
+                        method = res["method"].as_str().unwrap_or_default(),
+                        "tray menu: daemon service restarted"
+                    );
+                } else {
+                    let detail = res["message"].as_str().unwrap_or("重启失败");
+                    trayui::report_tray_action_failure(&app, "重启后台服务", detail);
+                }
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -2120,7 +2395,9 @@ fn run() {
             set_fullscreen,
             take_pending_nav,
             stage_send_files,
+            unstage_send_files,
             pick_send_files,
+            tray_panel_action,
             save_snapshot_png,
             open_external_url,
             reveal_inbox_file,
@@ -2159,7 +2436,8 @@ fn run() {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let offer_fetch_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-            let tray = TrayUi::build(&handle).map_err(|e| format!("tray init: {e}"))?;
+            let tray = TrayUi::build(&handle, handle_tray_menu_action)
+                .map_err(|e| format!("tray init: {e}"))?;
             handle.manage(tray);
             trayui::prewarm_tray_panel(&handle);
             if !start_minimized {
@@ -2326,182 +2604,6 @@ fn run() {
                 },
             ));
 
-            // Menu action: the share pause switch is settings.general.advertise
-            let act = handle.clone();
-            handle.listen(trayui::TOGGLE_REQUEST, move |_| {
-                let app = act.clone();
-                tauri::async_runtime::spawn(async move {
-                    let d = app.state::<Daemon>();
-                    let current = match d.request("GET", "/api/v1/settings", None).await {
-                        Ok(r) if r.status == 200 => r.body,
-                        Ok(r) => {
-                            trayui::report_tray_action_failure(
-                                &app,
-                                "切换共享状态",
-                                &format!("读取设置返回 HTTP {}", r.status),
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            trayui::report_tray_action_failure(
-                                &app,
-                                "切换共享状态",
-                                &e.to_string(),
-                            );
-                            return;
-                        }
-                    };
-                    let on = current["general"]["advertise"].as_bool().unwrap_or(true);
-                    let patch = serde_json::json!({"advertise": !on});
-                    match d.request("PATCH", "/api/v1/settings", Some(&patch)).await {
-                        Ok(r) if r.status < 300 => {
-                            tracing::info!("tray toggle: advertise -> {}", !on);
-                        }
-                        Ok(r) => {
-                            trayui::report_tray_action_failure(
-                                &app,
-                                "切换共享状态",
-                                &format!("更新设置返回 HTTP {}", r.status),
-                            );
-                        }
-                        Err(e) => {
-                            trayui::report_tray_action_failure(
-                                &app,
-                                "切换共享状态",
-                                &e.to_string(),
-                            );
-                        }
-                    }
-                });
-            });
-            let lock_act = handle.clone();
-            handle.listen(trayui::LOCK_INPUT_REQUEST, move |_| {
-                let app = lock_act.clone();
-                tauri::async_runtime::spawn(async move {
-                    let d = app.state::<Daemon>();
-                    match d
-                        .request(
-                            "POST",
-                            "/api/v1/input/lock",
-                            Some(&serde_json::json!({ "toggle": true })),
-                        )
-                        .await
-                    {
-                        Ok(r) if r.status < 300 => tracing::info!("tray lock-input toggled"),
-                        Ok(r) => trayui::report_tray_action_failure(
-                            &app,
-                            "切换键鼠锁定",
-                            &format!("HTTP {}", r.status),
-                        ),
-                        Err(e) => {
-                            trayui::report_tray_action_failure(
-                                &app,
-                                "切换键鼠锁定",
-                                &e.to_string(),
-                            );
-                        }
-                    }
-                });
-            });
-            let reclaim_act = handle.clone();
-            handle.listen(trayui::RECLAIM_REQUEST, move |_| {
-                let app = reclaim_act.clone();
-                tauri::async_runtime::spawn(async move {
-                    let d = app.state::<Daemon>();
-                    match d
-                        .request(
-                            "POST",
-                            "/api/v1/input/release",
-                            Some(&serde_json::json!({})),
-                        )
-                        .await
-                    {
-                        Ok(r) if r.status < 300 => tracing::info!("tray reclaim: released input"),
-                        Ok(r) => trayui::report_tray_action_failure(
-                            &app,
-                            "收回键鼠",
-                            &format!("HTTP {}", r.status),
-                        ),
-                        Err(e) => {
-                            trayui::report_tray_action_failure(&app, "收回键鼠", &e.to_string());
-                        }
-                    }
-                });
-            });
-            let clip_act = handle.clone();
-            handle.listen(trayui::SYNC_CLIP_REQUEST, move |_| {
-                let app = clip_act.clone();
-                tauri::async_runtime::spawn(async move {
-                    let d = app.state::<Daemon>();
-                    match d
-                        .request("POST", "/api/v1/clip/sync", Some(&serde_json::json!({})))
-                        .await
-                    {
-                        Ok(r) if r.status < 300 => {
-                            tracing::info!("tray sync clip: synced clipboard");
-                        }
-                        Ok(r) => trayui::report_tray_action_failure(
-                            &app,
-                            "同步剪贴板",
-                            &format!("HTTP {}", r.status),
-                        ),
-                        Err(e) => {
-                            trayui::report_tray_action_failure(&app, "同步剪贴板", &e.to_string());
-                        }
-                    }
-                });
-            });
-            let reconnect_act = handle.clone();
-            handle.listen(trayui::RECONNECT_REQUEST, move |_| {
-                let d = reconnect_act.state::<Daemon>();
-                let ev = reconnect_act.state::<std::sync::Arc<events::LinkStateCell>>();
-                let n = reconnect_act.state::<std::sync::Arc<events::ReconnectSignal>>();
-                let detail = trigger_reconnect(&d, &ev, &n);
-                tracing::info!(state = %detail.state, "tray menu: reconnect daemon triggered");
-            });
-            let restart_act = handle.clone();
-            handle.listen(trayui::RESTART_DAEMON_REQUEST, move |_| {
-                let app = restart_act.clone();
-                tauri::async_runtime::spawn(async move {
-                    let d = app.state::<Daemon>();
-                    let ev = app.state::<std::sync::Arc<events::LinkStateCell>>();
-                    let n = app.state::<std::sync::Arc<events::ReconnectSignal>>();
-                    let res = restart_daemon_service_inner(&d, &ev, &n).await;
-                    if res["ok"].as_bool() == Some(true) {
-                        tracing::info!(
-                            method = res["method"].as_str().unwrap_or_default(),
-                            "tray menu: daemon service restarted"
-                        );
-                    } else {
-                        let detail = res["message"].as_str().unwrap_or("重启失败");
-                        trayui::report_tray_action_failure(&app, "重启后台服务", detail);
-                    }
-                });
-            });
-            // Tray panel SPA actions (§6.3/§225)
-            let act = handle.clone();
-            handle.listen(traybridge::TRAY_ACTION_CHANNEL, move |ev| {
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
-                    match payload["action"].as_str().unwrap_or_default() {
-                        "open-main" => {
-                            let nav = payload["route"].as_str().map(|route| trayui::PendingNav {
-                                route: route.to_string(),
-                                peer: payload["peer"].as_str().map(ToString::to_string),
-                            });
-                            trayui::hide_tray_panel(&act);
-                            trayui::show_main_window(&act, nav);
-                        }
-                        "close" => trayui::hide_tray_panel(&act),
-                        "quit" => act.exit(0),
-                        "resize" => {
-                            if let Some(h) = payload["height"].as_f64() {
-                                trayui::resize_panel(&act, h);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            });
             // 深链接 (§6.3): tetherly://open opens the main window; tetherly://pair opens pairing modal.
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
@@ -3145,12 +3247,35 @@ mod tests {
         let main_only_cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/main-only.json"))
                 .expect("parse main-only.json");
+        let tray_and_main_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/tray-and-main.json"))
+                .expect("parse tray-and-main.json");
+        let tray_only_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/tray-only.json"))
+                .expect("parse tray-only.json");
         let send_files_cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/send-files.json"))
                 .expect("parse send-files.json");
         let snapshot_cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/save-snapshot.json"))
                 .expect("parse save-snapshot.json");
+        let phone_mirror_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/phone-mirror.json"))
+                .expect("parse phone-mirror.json");
+        let main_drag_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main-drag.json"))
+                .expect("parse main-drag.json");
+
+        let all_caps = [
+            &default_cap,
+            &main_only_cap,
+            &tray_and_main_cap,
+            &tray_only_cap,
+            &send_files_cap,
+            &snapshot_cap,
+            &phone_mirror_cap,
+            &main_drag_cap,
+        ];
 
         fn perms_of(v: &serde_json::Value) -> Vec<&str> {
             v["permissions"]
@@ -3164,9 +3289,13 @@ mod tests {
                 .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
                 .unwrap_or_default()
         }
+        let window_has_perm = |window: &str, perm: &str| -> bool {
+            all_caps
+                .iter()
+                .any(|cap| windows_of(cap).contains(&window) && perms_of(cap).contains(&perm))
+        };
 
         let main_only_perms = [
-            "allow-restart-daemon-service",
             "allow-read-local-logs",
             "allow-set-autostart",
             "allow-set-fullscreen",
@@ -3184,14 +3313,120 @@ mod tests {
                 perms_of(&main_only_cap).contains(&p),
                 "main-only.json missing {p}"
             );
+            assert!(window_has_perm("main", p));
+            assert!(!window_has_perm("tray-panel", p));
+            assert!(!window_has_perm("phone-mirror", p));
         }
+
+        // Daemon recovery is permitted on main and tray-panel, strictly denied on phone-mirror.
+        assert!(!def_p.contains(&"allow-restart-daemon-service"));
+        assert_eq!(windows_of(&tray_and_main_cap), vec!["main", "tray-panel"]);
+        assert!(window_has_perm("main", "allow-restart-daemon-service"));
+        assert!(window_has_perm(
+            "tray-panel",
+            "allow-restart-daemon-service"
+        ));
+        assert!(
+            !window_has_perm("phone-mirror", "allow-restart-daemon-service"),
+            "phone-mirror must be denied restart_daemon_service"
+        );
+
+        // Tray actions (including quit/open-main/resize) are restricted exclusively to tray-panel.
+        assert!(!def_p.contains(&"allow-tray-panel-action"));
+        assert_eq!(windows_of(&tray_only_cap), vec!["tray-panel"]);
+        assert!(window_has_perm("tray-panel", "allow-tray-panel-action"));
+        assert!(!window_has_perm("main", "allow-tray-panel-action"));
+        assert!(
+            !window_has_perm("phone-mirror", "allow-tray-panel-action"),
+            "phone-mirror must have no tray quit/action command permission"
+        );
+
+        // File staging/unstaging/picking and snapshots are denied to tray-panel.
         assert!(!def_p.contains(&"allow-save-snapshot-png"));
         assert!(!def_p.contains(&"allow-stage-send-files"));
+        assert!(!def_p.contains(&"allow-unstage-send-files"));
         assert!(!def_p.contains(&"allow-pick-send-files"));
-
         assert_eq!(windows_of(&main_only_cap), vec!["main"]);
         assert_eq!(windows_of(&send_files_cap), vec!["main", "phone-mirror"]);
         assert_eq!(windows_of(&snapshot_cap), vec!["main", "phone-mirror"]);
+        assert!(window_has_perm("main", "allow-unstage-send-files"));
+        assert!(window_has_perm("phone-mirror", "allow-unstage-send-files"));
+        assert!(!window_has_perm("tray-panel", "allow-unstage-send-files"));
         assert!(perms_of(&snapshot_cap).contains(&"allow-save-snapshot-png"));
+    }
+
+    #[test]
+    fn unstage_send_files_rejects_traversal_symlinks_and_removes_valid_staged_files() {
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-unstage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let stage_dir = root.join("send").join("ui");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let outside = root.join("secret.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        let staged_a = stage_dir.join("1234-a.bin");
+        let staged_b = stage_dir.join("1235-b.bin");
+        let subdir = stage_dir.join("nested");
+        std::fs::write(&staged_a, b"aaa").unwrap();
+        std::fs::write(&staged_b, b"bbb").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        // Reject traversal, path separators, drive/colon, empty, dots, and directories.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret.txt",
+            "..\\secret.txt",
+            "nested/file.bin",
+            "nested\\file.bin",
+            "C:evil.bin",
+            "bad\0name",
+        ] {
+            assert!(
+                unstage_send_files_from(&stage_dir, &[bad.to_string()]).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(unstage_send_files_from(&stage_dir, &["nested".to_string()]).is_err());
+
+        // Reject symlink inside stage_dir when the OS permits symlink creation.
+        #[cfg(unix)]
+        {
+            let link_path = stage_dir.join("link.bin");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(unstage_send_files_from(&stage_dir, &["link.bin".to_string()]).is_err());
+            assert!(outside.exists());
+        }
+        #[cfg(windows)]
+        {
+            let link_path = stage_dir.join("link.bin");
+            if std::os::windows::fs::symlink_file(&outside, &link_path).is_ok() {
+                assert!(unstage_send_files_from(&stage_dir, &["link.bin".to_string()]).is_err());
+                assert!(outside.exists());
+            }
+        }
+
+        // Valid staged files are removed; already-missing names are idempotent.
+        let removed = unstage_send_files_from(
+            &stage_dir,
+            &[
+                "1234-a.bin".to_string(),
+                "already-gone.bin".to_string(),
+                "1235-b.bin".to_string(),
+            ],
+        )
+        .expect("unstage valid files");
+        assert_eq!(removed, 2);
+        assert!(!staged_a.exists());
+        assert!(!staged_b.exists());
+        assert!(outside.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

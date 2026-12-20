@@ -14,7 +14,7 @@
   import type { Api } from "../lib/api/client";
   import type { Transport } from "../lib/transport/transport";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
-  import { normalizeDialRequest } from "../lib/pairing";
+  import { normalizeDialRequest, parsePairDialTargets, parsePairingUri } from "../lib/pairing";
   import { supportsPhoneMirror } from "../lib/remote/phoneMirror";
   import { openPhoneMirrorWindow } from "../lib/shell/bridge";
   import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
@@ -57,6 +57,7 @@
   let statusFilter = $state("all");
   let lastProbe: Record<string, unknown> | null = $state(null);
   let dialTarget = $state("");
+  let dialCandidateTargets = $state<string[]>([]);
   let dialPin = $state("");
   let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
@@ -453,20 +454,66 @@
     }
   });
 
+  function handleDialTargetInput(raw: string) {
+    const parsed = parsePairingUri(raw);
+    if (!parsed) return;
+    dialCandidateTargets = parsed.targets;
+    dialTarget = parsed.primaryTarget || parsed.device_id || "";
+    if (parsed.pin) {
+      dialPin = parsed.pin;
+    }
+    pushToast("已解析配对链接，请核对地址与 PIN 后点击连接", "info");
+  }
+
   async function submitDial() {
     const t = dialTarget.trim();
     if (!t || dialBusy) return;
     dialBusy = true;
-    const req = normalizeDialRequest(t, dialPin);
-    await withToast(async () => {
-      const rep = await api.dial(req);
-      dialPin = "";
-      return rep;
-    }, `已向 ${req.addr ?? req.peer} 发起配对连接`);
-    dialBusy = false;
+    const parsedUri = parsePairingUri(t);
+    const effectivePin = dialPin.trim() || parsedUri?.pin || "";
+    let candidates: string[];
+    if (parsedUri && parsedUri.targets.length > 0) {
+      candidates = parsedUri.targets;
+      dialCandidateTargets = parsedUri.targets;
+    } else {
+      const manualTargets = parsePairDialTargets(t);
+      const baseTargets = manualTargets.length > 0 ? manualTargets : [t];
+      candidates =
+        baseTargets.length === 1 &&
+        dialCandidateTargets.length > 1 &&
+        baseTargets[0] === dialCandidateTargets[0]
+          ? dialCandidateTargets
+          : baseTargets;
+    }
+    let connectedTarget = candidates[0];
+    try {
+      const ok = await withToast(async () => {
+        let lastError: unknown;
+        for (const candidate of candidates) {
+          const req = normalizeDialRequest(candidate, effectivePin);
+          const label = req.addr ?? req.peer ?? candidate;
+          try {
+            const rep = await api.dial(req);
+            connectedTarget = label;
+            dialTarget = candidate;
+            dialPin = "";
+            return rep;
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "配对连接失败"));
+      });
+      if (ok) {
+        pushToast(`已向 ${connectedTarget} 发起配对连接`, "success");
+      }
+    } finally {
+      dialBusy = false;
+    }
   }
 
   function fillDiscovered(d: Device) {
+    dialCandidateTargets = [];
     dialTarget = d.addr ?? d.id;
     queueMicrotask(() => dialPinEl?.focus());
   }
@@ -647,15 +694,16 @@
     <span class="ic lg"><Icon name="link" size={16} /></span>
     <div class="main min-w-[180px]">
       <div class="name">主动拨号配对</div>
-      <div class="sub">输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对端生成的 8 位 PIN。</div>
+      <div class="sub">输入对端局域网 / EasyTier 地址、8 位 PIN，或直接粘贴 tetherly://pair 配对链接。</div>
     </div>
     <div class="acts flex-wrap">
       <input
         aria-label="对端地址或设备 ID"
         class="input w-48 mono"
         bind:value={dialTarget}
+        oninput={(e) => handleDialTargetInput((e.currentTarget as HTMLInputElement).value)}
         disabled={dialBusy}
-        placeholder="IP:45717 或设备名"
+        placeholder="IP:45717、设备名或配对链接"
       />
       <input
         bind:this={dialPinEl}

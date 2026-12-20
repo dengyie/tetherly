@@ -9,6 +9,8 @@ export type ServerEvent = {
   id: number; // seq
   type: string; // event name, e.g. "device.updated" | "snapshot"
   data: unknown;
+  /** True when replayed from the Tauri shell's cached snapshot on window wake. */
+  replay?: boolean;
 };
 
 export type LinkState = "connecting" | "live" | "resyncing" | "offline";

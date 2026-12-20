@@ -1,6 +1,7 @@
 import type { Api } from "../api/client";
 import type { Transfer } from "../api/gen/api";
 import { listenFileDrops } from "../shelf";
+import { unstageSendFiles } from "../shell/bridge";
 import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../transfers";
 import { isTauri, type TauriBridge } from "../transport/tauri";
 import { pushToast } from "../ui/toast";
@@ -52,7 +53,38 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
   const queue: QueuedDropBatch[] = [];
   let workerPromise: Promise<void> | null = null;
   let cancelRequested = false;
+  let disposed = false;
+  let watchEpoch = 0;
+  let pollSleepCancel: (() => void) | null = null;
   let trackedTransferIds: string[] = [];
+
+  function wakeWatcher(): void {
+    watchEpoch += 1;
+    const cancel = pollSleepCancel;
+    pollSleepCancel = null;
+    cancel?.();
+  }
+
+  function waitPoll(ms: number, epoch: number): Promise<void> {
+    if (disposed || cancelRequested || watchEpoch !== epoch) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (pollSleepCancel === cancel) {
+          pollSleepCancel = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      const cancel = () => {
+        clearTimeout(timer);
+        finish();
+      };
+      pollSleepCancel = cancel;
+    });
+  }
 
   function emitSent(names: string[]): void {
     if (names.length === 0) return;
@@ -106,8 +138,9 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     const succeeded: string[] = [];
     const failed: Array<{ name: string; error: string }> = [];
     if (entries.length === 0) return { succeeded, failed };
-    if (typeof api.transfers !== "function" || cancelRequested) {
-      return { succeeded: entries.map((e) => e.name), failed };
+    const myEpoch = watchEpoch;
+    if (typeof api.transfers !== "function" || cancelRequested || disposed) {
+      return { succeeded: cancelRequested || disposed ? [] : entries.map((e) => e.name), failed };
     }
 
     const pending = new Map<string, TrackedSendEntry>(entries.map((e) => [e.id, e]));
@@ -117,13 +150,14 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     let seenInStore = false;
     let emptyPollMisses = 0;
 
-    while (pending.size > 0 && !cancelRequested) {
+    while (pending.size > 0 && !cancelRequested && !disposed && watchEpoch === myEpoch) {
       let snapshot;
       try {
         snapshot = await api.transfers();
       } catch {
         break;
       }
+      if (cancelRequested || disposed || watchEpoch !== myEpoch) break;
       if (!snapshot || !Array.isArray(snapshot.transfers)) {
         break;
       }
@@ -150,12 +184,13 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         }
       }
 
-      if (pending.size === 0 || cancelRequested) break;
+      if (pending.size === 0 || cancelRequested || disposed || watchEpoch !== myEpoch) break;
 
       let outboxPending = false;
       if (!foundAnyMatch && typeof api.outbox === "function") {
         try {
           const ob = await api.outbox();
+          if (cancelRequested || disposed || watchEpoch !== myEpoch) break;
           if (ob && Array.isArray(ob.entries)) {
             for (const [id, entry] of [...pending.entries()]) {
               const obMatch = ob.entries.find((e) => e.transfer_id === id);
@@ -185,7 +220,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         }
       }
 
-      if (pending.size === 0 || cancelRequested) break;
+      if (pending.size === 0 || cancelRequested || disposed || watchEpoch !== myEpoch) break;
 
       if (!foundAnyMatch && !seenInStore) {
         emptyPollMisses += 1;
@@ -199,7 +234,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
           pending.clear();
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 80)));
+        await waitPoll(Math.min(pollMs, 80), myEpoch);
         continue;
       }
 
@@ -216,7 +251,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         break;
       }
 
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await waitPoll(pollMs, myEpoch);
     }
 
     return { succeeded, failed };
@@ -236,14 +271,28 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         "stage_send_files",
         { paths: batch.paths },
       );
-      if (cancelRequested) return;
+      const remainingRels = new Set(
+        staged
+          .map((item) => item.staged_rel)
+          .filter((rel): rel is string => typeof rel === "string" && rel.length > 0),
+      );
+      const cleanupRemainingStaged = async () => {
+        if (remainingRels.size === 0) return;
+        const rels = [...remainingRels];
+        remainingRels.clear();
+        await unstageSendFiles(rels);
+      };
+      if (cancelRequested || disposed) {
+        await cleanupRemainingStaged();
+        return;
+      }
       totalFiles = staged.length;
       totalBytes = staged.reduce((sum, item) => sum + (item.size ?? 0), 0);
       completedFiles = 0;
       sentBytes = 0;
 
       for (const item of staged) {
-        if (cancelRequested) break;
+        if (cancelRequested || disposed) break;
         currentFileName = item.name;
         try {
           const rep = await api.sendClientFile({
@@ -251,6 +300,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
             name: item.name,
             staged_rel: item.staged_rel,
           });
+          remainingRels.delete(item.staged_rel);
           if (rep?.transfer_id && typeof api.transfers === "function") {
             trackedEntries.push({ id: rep.transfer_id, name: item.name, size: item.size ?? 0 });
             trackedTransferIds = [...trackedTransferIds, rep.transfer_id];
@@ -273,6 +323,10 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
             error: err instanceof Error ? err.message : String(err),
           });
         }
+      }
+      if (cancelRequested || disposed) {
+        await cleanupRemainingStaged();
+        return;
       }
     } else {
       totalFiles = batch.paths.length;
@@ -307,11 +361,11 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     }
 
     const watched =
-      !cancelRequested && trackedEntries.length > 0
+      !cancelRequested && !disposed && trackedEntries.length > 0
         ? await watchTrackedTransfers(api, trackedEntries)
         : { succeeded: [], failed: [] };
 
-    if (!cancelRequested) {
+    if (!cancelRequested && !disposed) {
       emitSent([...immediateSucceeded, ...watched.succeeded]);
       for (const item of [...failed, ...watched.failed].slice(0, 3)) {
         pushToast(`${item.name} 发送失败：${item.error}`, "error", 6000);
@@ -346,7 +400,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     workerPromise = (async () => {
       sendingDropFiles = true;
       try {
-        while (queue.length > 0 && !cancelRequested) {
+        while (queue.length > 0 && !cancelRequested && !disposed) {
           const next = queue.shift()!;
           queuedCount = queue.length;
           try {
@@ -356,7 +410,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
               await processFilesBatch(next);
             }
           } catch (err) {
-            if (!cancelRequested) {
+            if (!cancelRequested && !disposed) {
               pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
             }
           }
@@ -365,7 +419,9 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         }
       } finally {
         queue.length = 0;
-        cancelRequested = false;
+        if (!disposed) {
+          cancelRequested = false;
+        }
         sendingDropFiles = false;
         resetProgress();
         workerPromise = null;
@@ -375,14 +431,14 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
   }
 
   async function sendDroppedPaths(paths: string[], peerId = opts.getPeerId()): Promise<void> {
-    if (paths.length === 0 || !opts.isEnabled() || !peerId) return;
+    if (disposed || paths.length === 0 || !opts.isEnabled() || !peerId) return;
     queue.push({ kind: "paths", paths: [...paths], peerId });
     queuedCount = queue.length;
     await ensureWorker();
   }
 
   async function sendFiles(files: File[], peerId = opts.getPeerId()): Promise<void> {
-    if (!opts.isEnabled() || !peerId || files.length === 0) return;
+    if (disposed || !opts.isEnabled() || !peerId || files.length === 0) return;
     queue.push({ kind: "files", files: [...files], peerId });
     queuedCount = queue.length;
     await ensureWorker();
@@ -391,6 +447,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
   async function cancelActiveTransfers(): Promise<void> {
     if (!sendingDropFiles && !activeTransfer && trackedTransferIds.length === 0) return;
     cancelRequested = true;
+    wakeWatcher();
     queue.length = 0;
     queuedCount = 0;
     const ids = new Set(trackedTransferIds);
@@ -409,24 +466,42 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     }
     activeTransfer = null;
     trackedTransferIds = [];
-    pushToast("已取消文件发送", "info");
+    if (!disposed) {
+      pushToast("已取消文件发送", "info");
+    }
+  }
+
+  function dispose(): void {
+    disposed = true;
+    cancelRequested = true;
+    queue.length = 0;
+    queuedCount = 0;
+    dragOver = false;
+    htmlDragDepth = 0;
+    wakeWatcher();
   }
 
   function bindTauriDrops(): () => void {
     const enabled = opts.isEnabled();
     const peerId = opts.getPeerId();
-    if (!enabled || !peerId) {
+    if (disposed || !enabled || !peerId) {
       dragOver = false;
       htmlDragDepth = 0;
-      return () => {};
+      return () => {
+        wakeWatcher();
+      };
     }
-    return listenFileDrops(
+    const unlisten = listenFileDrops(
       (paths) => void sendDroppedPaths(paths, peerId),
       (over) => {
         dragOver = over;
         if (!over) htmlDragDepth = 0;
       },
     );
+    return () => {
+      unlisten();
+      wakeWatcher();
+    };
   }
 
   function onDragEnter(e: DragEvent): void {
@@ -513,6 +588,7 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     sendDroppedPaths,
     sendFiles,
     cancelActiveTransfers,
+    dispose,
     onDragEnter,
     onDragOver,
     onDragLeave,

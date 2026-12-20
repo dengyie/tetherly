@@ -310,6 +310,32 @@ describe("settings page", () => {
     expect(await screen.findByText(/v0\.6\.5/)).toBeTruthy();
     expect(screen.getByText(/最新 v0\.6\.6/)).toBeTruthy();
 
+    // Release URL must be rendered as a button (never <a href>) so middle-click/Ctrl-click cannot bypass HTTPS validation.
+    const releaseBtn = screen.getByRole("button", { name: /GitHub Release/ });
+    expect(releaseBtn.tagName).toBe("BUTTON");
+    expect(document.querySelector('a[href*="github.com/dengyie/tetherly"]')).toBeNull();
+    const prevTauri = (globalThis as { __TAURI__?: unknown }).__TAURI__;
+    const openedUrls: string[] = [];
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "open_external_url" && typeof args?.url === "string") {
+            openedUrls.push(args.url);
+          }
+          return null;
+        },
+      },
+      event: { listen: async () => () => {} },
+    };
+    try {
+      await fireEvent.click(releaseBtn);
+      await waitFor(() =>
+        expect(openedUrls).toEqual(["https://github.com/dengyie/tetherly/releases/tag/v0.6.6"]),
+      );
+    } finally {
+      (globalThis as { __TAURI__?: unknown }).__TAURI__ = prevTauri;
+    }
+
     await fireEvent.click(screen.getByRole("switch", { name: "自动检查更新" }));
     expect(t.calls).toContainEqual({
       method: "PATCH",

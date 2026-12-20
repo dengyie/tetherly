@@ -69,7 +69,7 @@
     onLayout?: () => void;
     onOpenDiagnostics?: () => void;
     onReconnect?: () => void | Promise<void>;
-    onRestartDaemon?: () => void | Promise<void>;
+    onRestartDaemon?: () => void | Promise<unknown>;
     onSystemRenamed?: (name: string) => void;
   } = $props();
 
@@ -174,7 +174,12 @@
   $effect(() => {
     if (!countingDown) return;
     const id = setInterval(() => {
-      remainingSecs = Math.max(0, remainingSecs - 1);
+      const next = Math.max(0, remainingSecs - 1);
+      remainingSecs = next;
+      if (next === 0) {
+        pin = "";
+        pinGrantMeta = null;
+      }
     }, 1000);
     return () => clearInterval(id);
   });

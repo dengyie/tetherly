@@ -1399,20 +1399,13 @@
           <div class="flex w-full items-center justify-between gap-2">
             <span class="name">版本说明</span>
             {#if updateStatus.release_url}
-              <a
-                class="link text-[11.5px]"
-                href={updateStatus.release_url}
-                target="_blank"
-                rel="noreferrer"
-                onclick={(e) => {
-                  if (isTauri() && updateStatus?.release_url) {
-                    e.preventDefault();
-                    void withToast(() => openExternalUrl(updateStatus!.release_url!));
-                  }
-                }}
+              <button
+                type="button"
+                class="link text-[11.5px] inline-flex items-center gap-1 cursor-pointer bg-transparent border-0 p-0"
+                onclick={() => void withToast(() => openExternalUrl(updateStatus!.release_url!))}
               >
                 GitHub Release <Icon name="external-link" size={11} />
-              </a>
+              </button>
             {/if}
           </div>
           {#if updateStatus.release_notes}

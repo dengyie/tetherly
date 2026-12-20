@@ -584,4 +584,212 @@ describe("remote shared controllers (fileDrop & videoStream)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("createRemoteVideoStream triggers pre-first-frame freeze watchdog and delivers SW-fallback immediate + trailing debounced keyframes", async () => {
+    vi.useFakeTimers();
+    try {
+      const h264Resolvers: Array<(pkt: ArrayBuffer | null) => void> = [];
+      const screenKeyframe = vi.fn().mockResolvedValue({ ok: true });
+      const configs: Array<{ hardwareAcceleration?: string }> = [];
+      let lastErrorCb: ((err: DOMException) => void) | null = null;
+
+      class SwFallbackDecoder {
+        state: CodecState = "unconfigured";
+        decodeQueueSize = 0;
+        static isConfigSupported = vi.fn(async () => ({ supported: true }));
+        constructor(init: { output: (f: VideoFrame) => void; error: (err: DOMException) => void }) {
+          void init.output;
+          lastErrorCb = init.error;
+        }
+        configure(cfg: { hardwareAcceleration?: string }) {
+          configs.push(cfg);
+          this.state = "configured";
+        }
+        decode() {}
+        reset() {
+          this.state = "unconfigured";
+        }
+        close() {
+          this.state = "closed";
+        }
+      }
+      class FakeChunk {
+        constructor(_init: unknown) {}
+      }
+      globalThis.VideoDecoder = SwFallbackDecoder as unknown as typeof VideoDecoder;
+      globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+      const makeDeltaPacket = (gen: number, seq: number, width = 1280, height = 720): ArrayBuffer => {
+        const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]);
+        const buf = new Uint8Array(H264_HEADER_BYTES + payload.byteLength);
+        const view = new DataView(buf.buffer);
+        view.setUint32(0, gen, true);
+        view.setUint32(8, seq, true);
+        view.setUint32(16, width, true);
+        view.setUint32(20, height, true);
+        view.setUint32(24, H264_FLAG_H264, true);
+        view.setUint32(28, gen * 16_666, true);
+        buf.set(payload, H264_HEADER_BYTES);
+        return buf.buffer;
+      };
+
+      const stream = createRemoteVideoStream({
+        getApi: () =>
+          ({
+            fetchScreenH264Frame: (_afterSeq: number, _timeoutMs?: number, signal?: AbortSignal) =>
+              new Promise<ArrayBuffer | null>((resolve) => {
+                if (signal?.aborted) {
+                  resolve(null);
+                  return;
+                }
+                const onAbort = () => resolve(null);
+                signal?.addEventListener("abort", onAbort, { once: true });
+                h264Resolvers.push((pkt) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  resolve(pkt);
+                });
+              }),
+            screenKeyframe,
+          }) as never,
+      });
+
+      const canvas = document.createElement("canvas");
+      vi.spyOn(canvas, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+
+      const stopWatchdog = stream.startFreezeWatchdog({ thresholdMs: 4000, intervalMs: 1000 });
+      const stopPump = stream.startPump({
+        canvas,
+        peerId: "peer-h264-init",
+        useH264: true,
+        isActive: () => true,
+      });
+
+      // 1) Two initial non-IDR deltas before any IDR trigger pump keyframe request #1.
+      await vi.advanceTimersByTimeAsync(10);
+      h264Resolvers.shift()!(makeDeltaPacket(1, 1));
+      await vi.advanceTimersByTimeAsync(10);
+      h264Resolvers.shift()!(makeDeltaPacket(2, 2));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screenKeyframe).toHaveBeenCalledTimes(1);
+
+      // 2) IDR arrives 50ms later, configures HW decoder, and fails -> SW fallback completes within 500ms!
+      await vi.advanceTimersByTimeAsync(50);
+      h264Resolvers.shift()!(makeH264Packet(3, 3));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(configs[0]?.hardwareAcceleration).toBe("prefer-hardware");
+      lastErrorCb!(new DOMException("hw decode failed", "EncodingError"));
+      await vi.advanceTimersByTimeAsync(10);
+      // Immediate SW fallback keyframe must NOT be swallowed by the 500ms debounce window.
+      expect(screenKeyframe).toHaveBeenCalledTimes(2);
+
+      // 3) SW decoder receives an IDR (1280x720) then a rotated delta (720x1280) 100ms later (inside 500ms debounce)
+      //    -> non-immediate onNeedKeyframe schedules a trailing timer that fires after the remaining window.
+      await vi.advanceTimersByTimeAsync(50);
+      h264Resolvers.shift()!(makeH264Packet(4, 4));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(configs[1]?.hardwareAcceleration).toBe("prefer-software");
+      h264Resolvers.shift()!(makeDeltaPacket(5, 5, 720, 1280));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screenKeyframe).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screenKeyframe).toHaveBeenCalledTimes(3);
+
+      // 4) Zero decoded frames ever arrived (lastFrameAtMs === 0), yet pre-first-frame watchdog triggers recovery >4s after pump start!
+      expect(stream.lastFrameAtMs).toBe(0);
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(stream.frameFreezeRecovering).toBe(true);
+      expect(screenKeyframe.mock.calls.length).toBeGreaterThanOrEqual(4);
+
+      stopPump();
+      stopWatchdog();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("createPeerFileDrop unstages remaining files when cancelled after stage_send_files and aborts watchTrackedTransfers on unmount", async () => {
+    let resolveStage!: (v: Array<{ name: string; staged_rel: string; size: number }>) => void;
+    const unstagedBatches: string[][] = [];
+    const sendClientFile = vi.fn(async () => ({ transfer_id: "tx-watch", name: "live.bin", size: 2048, peer: "peer-1" }));
+    const transfersPoll = vi.fn(async () => ({
+      active_count: 1,
+      terminal_count: 0,
+      transfers: [
+        {
+          transfer_id: "tx-watch",
+          peer: "peer-1",
+          direction: "outbound" as const,
+          filename: "live.bin",
+          total: 2048,
+          transferred: 512,
+          speed_bps: 100,
+          phase: "transferring" as const,
+          started_ms: 1,
+          updated_ms: 2,
+        },
+      ],
+      stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+    }));
+
+    let stageCall = 0;
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "stage_send_files") {
+            stageCall += 1;
+            if (stageCall === 1) {
+              return new Promise((res) => {
+                resolveStage = res;
+              });
+            }
+            return Promise.resolve([{ name: "live.bin", staged_rel: "rel_live", size: 2048 }]);
+          }
+          if (cmd === "unstage_send_files") {
+            unstagedBatches.push((args?.stagedRels as string[]) ?? []);
+            return Promise.resolve(unstagedBatches[unstagedBatches.length - 1].length);
+          }
+          return Promise.resolve({});
+        }) as never,
+      },
+      event: { listen: async () => () => {} },
+    };
+
+    const dropCtrl = createPeerFileDrop({
+      getApi: () => ({
+        sendClientFile: sendClientFile as never,
+        sendFile: vi.fn(async () => ({ ok: true }) as never),
+        transfers: transfersPoll as never,
+      }),
+      getPeerId: () => "peer-1",
+      isEnabled: () => true,
+      pollIntervalMs: 30_000,
+    });
+
+    // Cancel while stage_send_files is in-flight -> resolves and immediately calls unstage_send_files!
+    const pCancel = dropCtrl.sendDroppedPaths(["a.bin", "b.bin"]);
+    await vi.waitFor(() => expect(stageCall).toBe(1));
+    await dropCtrl.cancelActiveTransfers();
+    resolveStage([
+      { name: "a.bin", staged_rel: "rel_a", size: 100 },
+      { name: "b.bin", staged_rel: "rel_b", size: 200 },
+    ]);
+    await pCancel;
+    expect(unstagedBatches).toEqual([["rel_a", "rel_b"]]);
+    expect(sendClientFile).not.toHaveBeenCalled();
+
+    // Unmount/cleanup via bindTauriDrops disposer aborts watchTrackedTransfers immediately (without waiting 30s).
+    const unbind = dropCtrl.bindTauriDrops();
+    const startedAt = Date.now();
+    const pWatch = dropCtrl.sendDroppedPaths(["live.bin"]);
+    await vi.waitFor(() => expect(transfersPoll).toHaveBeenCalledTimes(1));
+    unbind();
+    await pWatch;
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+    expect(transfersPoll).toHaveBeenCalledTimes(1);
+
+    // Calling dispose() prevents future drops and tears down cleanly.
+    dropCtrl.dispose();
+    await dropCtrl.sendDroppedPaths(["after-dispose.bin"]);
+    expect(stageCall).toBe(2);
+  });
 });

@@ -187,6 +187,7 @@ describe("app flows over MockTransport", () => {
         "/api/v1/inbox",
         "/api/v1/layout",
         "/api/v1/offers",
+        "/api/v1/remote/session",
         "/api/v1/settings",
         "/api/v1/transfers",
       ]),
@@ -3378,16 +3379,21 @@ describe("app flows over MockTransport", () => {
     view.unmount();
   });
 
-  it("Transfers: Tauri submitDirectSend delegates to stage_send_files + POST /api/v1/transfers/client and clears sendPath", async () => {
+  it("Transfers: hides manual path text input in Tauri mode, shows allowlist error guidance, and retains manual path form in browser mode", async () => {
     const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
     const stagedCalls: string[][] = [];
+    let rejectStageWith: string | null = null;
     try {
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
         core: {
           invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "pick_send_files") {
+              return ["C:\\temp\\report.zip"] as T;
+            }
             if (cmd === "stage_send_files") {
               const paths = (args?.paths as string[]) ?? [];
               stagedCalls.push(paths);
+              if (rejectStageWith) throw new Error(rejectStageWith);
               return [{ name: "report.zip", staged_rel: "staged_0", size: 42 }] as T;
             }
             return {} as T;
@@ -3415,10 +3421,12 @@ describe("app flows over MockTransport", () => {
         },
       });
 
-      const input = screen.getByLabelText("本机文件路径") as HTMLInputElement;
-      await fireEvent.input(input, { target: { value: "C:\\temp\\report.zip" } });
-      await fireEvent.click(screen.getByRole("button", { name: "发送路径" }));
+      // Manual text path input & submit button are hidden in Tauri desktop mode
+      expect(screen.queryByLabelText("本机文件路径")).toBeNull();
+      expect(screen.queryByRole("button", { name: "发送路径" })).toBeNull();
 
+      // Native picker button remains available and routes via stage_send_files -> /api/v1/transfers/client
+      await fireEvent.click(screen.getByTestId("transfers-pick-files"));
       await waitFor(() => expect(stagedCalls).toEqual([["C:\\temp\\report.zip"]]));
       await waitFor(() =>
         expect(t.calls).toContainEqual({
@@ -3428,8 +3436,38 @@ describe("app flows over MockTransport", () => {
         }),
       );
       expect(t.calls.some((c) => c.path === "/api/v1/send")).toBe(false);
-      await waitFor(() => expect(input.value).toBe(""));
+
+      // Matching "not authorized by native drop" error displays friendly Chinese guidance toast
+      const pickBtn = screen.getByTestId("transfers-pick-files") as HTMLButtonElement;
+      await waitFor(() => expect(pickBtn.disabled).toBe(false));
+      clearToasts();
+      rejectStageWith = "file path is not authorized by native drop";
+      await fireEvent.click(pickBtn);
+      await waitFor(() =>
+        expect(get(toasts).some((m) => m.type === "error" && m.message.includes("选择文件"))).toBe(true),
+      );
       view.unmount();
+
+      // Browser mode retains manual path input & /api/v1/send
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = undefined;
+      const browserView = render(Transfers, {
+        props: {
+          data: { active_count: 0, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } },
+          devices: [d1],
+          api: new Api(t),
+        },
+      });
+      const input = screen.getByLabelText("本机文件路径") as HTMLInputElement;
+      await fireEvent.input(input, { target: { value: "C:\\temp\\browser.zip" } });
+      await fireEvent.click(screen.getByRole("button", { name: "发送路径" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/transfers",
+          body: { path: "C:\\temp\\browser.zip", peer: "d1" },
+        }),
+      );
+      browserView.unmount();
     } finally {
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
     }
@@ -3698,6 +3736,340 @@ describe("app flows over MockTransport", () => {
       view.unmount();
     } finally {
       location.hash = prevHash;
+    }
+  });
+
+  it("PhoneMirror closeMirror spares unrelated main-window desktop and AirPlay sessions while stopping matching active phone session", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let closeWindowCalls = 0;
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "close_phone_mirror") closeWindowCalls += 1;
+          return null as T;
+        },
+      },
+      event: { listen: async () => () => {} },
+    };
+    try {
+      // 1) Mirror targeted at android-1 while main window holds active desktop-main session -> X must NOT call stopRemoteSession
+      location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+      const tDesktop = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { ok: true, active: true, phase: "streaming", session_id: "rs_desk", peer_id: "desktop-main", allow_control: true };
+        }
+        if (method === "POST" && path === "/api/v1/remote/session/start") {
+          throw new ApiError(409, "conflict", "remote session already active");
+        }
+        return { ok: true };
+      });
+      tDesktop.setLinkState("live");
+      const v1 = render(PhoneMirror, { api: new Api(tDesktop), transport: tDesktop });
+      const closeBtn1 = await screen.findByTestId("mirror-close-btn");
+      await fireEvent.click(closeBtn1);
+      await waitFor(() => expect(closeWindowCalls).toBe(1));
+      expect(tDesktop.calls.some((c) => c.path === "/api/v1/remote/session/stop")).toBe(false);
+      v1.unmount();
+
+      // 2) Active AirPlay session -> X must NOT call stopRemoteSession (would stop uxplay receiver)
+      location.hash = "#phone-mirror&peer=airplay&name=iPhone&attach=1";
+      const tAir = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { ok: true, active: true, phase: "streaming", session_id: "rs_airplay", peer_id: "airplay", allow_control: false };
+        }
+        if (method === "GET" && path === "/api/v1/airplay/status") {
+          return { available: true, running: true, service_name: "Tetherly AirPlay", width: 1170, height: 2532, frames_rx: 5 };
+        }
+        return { ok: true };
+      });
+      tAir.setLinkState("live");
+      const v2 = render(PhoneMirror, { api: new Api(tAir), transport: tAir });
+      await waitFor(() => expect(screen.getByTestId("mirror-readonly-badge")).toBeTruthy());
+      await fireEvent.click(screen.getByTestId("mirror-close-btn"));
+      await waitFor(() => expect(closeWindowCalls).toBe(2));
+      expect(tAir.calls.some((c) => c.path === "/api/v1/remote/session/stop")).toBe(false);
+      v2.unmount();
+
+      // 3) Active matching phone session -> X MUST call stopRemoteSession
+      location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+      const tPhone = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { ok: true, active: true, phase: "streaming", session_id: "rs_android", peer_id: "android-1", allow_control: true };
+        }
+        return { ok: true };
+      });
+      tPhone.setLinkState("live");
+      const v3 = render(PhoneMirror, { api: new Api(tPhone), transport: tPhone });
+      await waitFor(() => expect((screen.getByRole("button", { name: "刷新画面" }) as HTMLButtonElement).disabled).toBe(false));
+      await fireEvent.click(screen.getByTestId("mirror-close-btn"));
+      await waitFor(() => expect(closeWindowCalls).toBe(3));
+      expect(tPhone.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/remote/session/stop",
+        body: { reason: "user closed mirror" },
+      });
+      v3.unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+      location.hash = prevHash;
+    }
+  });
+
+  it("PhoneMirror releases stale touch press on touchMode toggle and releases modifiers after 120ms toolbar focus drift", async () => {
+    vi.useFakeTimers();
+    const prevHash = location.hash;
+    const prevW = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 900, configurable: true });
+    location.hash = "#phone-mirror&peer=phone-1&name=Phone&attach=1";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_phone",
+            peer_id: "phone-1",
+            allow_control: true,
+            codec: "rgba",
+            rx_frames: 1,
+            rx_bytes: 100,
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+      t.setLinkState("live");
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await vi.advanceTimersByTimeAsync(30);
+
+      const stage = view.container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(stage).toBeTruthy();
+      vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 300,
+        height: 600,
+        right: 300,
+        bottom: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      // Enter direct touchMode first, hold an active touch press, then toggle back -> must emit touch UP before switching!
+      const touchToggleBtn = screen.getByRole("button", { name: "切换触控/鼠标模式" });
+      await fireEvent.click(touchToggleBtn);
+      await vi.advanceTimersByTimeAsync(10);
+      await fireEvent.pointerDown(stage, { pointerId: 7, button: 0, buttons: 1, clientX: 150, clientY: 300 });
+      await vi.advanceTimersByTimeAsync(10);
+      const beforeToggle = t.calls.length;
+      await fireEvent.click(touchToggleBtn);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(
+        t.calls.slice(beforeToggle).some(
+          (c) =>
+            c.path === "/api/v1/remote/session/input" &&
+            ((c.body as { events?: Array<{ kind?: string; action?: number }> })?.events ?? []).some(
+              (ev) => ev.kind === "touch" && ev.action === TOUCH_ACTION.UP,
+            ),
+        ),
+      ).toBe(true);
+
+      // Focus drift onto toolbar button: suppressed immediately, emits release_all after 120ms timer.
+      stage.focus();
+      const refreshBtn = screen.getByTestId("mirror-refresh-btn");
+      const beforeDrift = t.calls.length;
+      await fireEvent.pointerDown(refreshBtn);
+      refreshBtn.focus();
+      await fireEvent.focusOut(stage, { relatedTarget: null });
+      expect(
+        t.calls.slice(beforeDrift).some((c) => JSON.stringify(c.body).includes("release_all")),
+      ).toBe(false);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(
+        t.calls.slice(beforeDrift).some((c) => JSON.stringify(c.body).includes("release_all")),
+      ).toBe(true);
+
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevW, configurable: true });
+      location.hash = prevHash;
+      vi.useRealTimers();
+    }
+  });
+
+  it("App SSE offline->live refreshes offers, remoteSession, and sections; cached wake snapshot replay preserves mediaStates/mirror dedup and avoids duplicate sseEvents", async () => {
+    const prevHash = location.hash;
+    location.hash = "";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/offers") return { count: 0, offers: [], auto_accept_trusted: false };
+        if (method === "GET" && path === "/api/v1/remote/session") return { active: false, phase: "idle" };
+        if (method === "GET" && path === "/api/v1/settings") {
+          return { general: { name: "Desk", advertise: true, reconnect: true, loopback_only: false, overlay_enabled: true }, transfer: { auto_accept: false } };
+        }
+        if (method === "GET" && path === "/api/v1/layout") return { version: 1, screens: [] };
+        if (method === "GET" && path === "/api/v1/transfers") {
+          return { active_count: 0, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } };
+        }
+        if (method === "GET" && path === "/api/v1/inbox") return { count: 0, files: [] };
+        if (method === "GET" && path === "/api/v1/activity") return { candidates: [], replies: [], messages: [], handoffs: [] };
+        if (method === "GET" && path === "/api/v1/diagnostics") return { ok: true, event_seq: 10, legacy_routes: [] };
+        if (method === "GET" && path.startsWith("/api/v1/diagnostics/logs")) return { lines: [] };
+        if (method === "GET" && path === "/api/v1/diagnostics/log-level") return { filter: "info", baseline: "info" };
+        return { ok: true };
+      });
+
+      const view = render(App, { props: { transport: t } });
+      const d1 = device("d1", "Desktop-1", { online: true });
+      const baseSnap: Snapshot = snapshot([d1]);
+
+      t.setLinkState("live");
+      t.emit({ id: 10, type: "snapshot", data: baseSnap });
+      await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/remote/session")).toBe(true));
+
+      // Populate transient mediaStates and handledMirrorSessionIds.
+      t.emit({
+        id: 11,
+        type: "diagnostic",
+        data: {
+          kind: "media_state_changed",
+          payload: { peer_id: "d1", title: "Keep Alive Song", artist: "Band", state: "playing", volume_percent: 60 },
+        },
+      });
+      t.emit({
+        id: 12,
+        type: "diagnostic",
+        data: {
+          kind: "remote_mirror_requested",
+          payload: { session_id: "rs_mirror_1", peer_id: "d1", peer_name: "Desktop-1" },
+        },
+      });
+      await waitFor(() => expect(get(toasts).filter((m) => m.message.includes("收到手机投屏"))).toHaveLength(1));
+
+      // Emit cached window-wake replay snapshot (both with replay: true and identical seq id: 10).
+      t.emit({ id: 13, type: "snapshot", data: baseSnap, replay: true });
+      t.emit({ id: 10, type: "snapshot", data: baseSnap });
+
+      // Mirror dedup must survive cached replay (no duplicate toast for rs_mirror_1).
+      t.emit({
+        id: 14,
+        type: "diagnostic",
+        data: {
+          kind: "remote_mirror_requested",
+          payload: { session_id: "rs_mirror_1", peer_id: "d1", peer_name: "Desktop-1" },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(get(toasts).filter((m) => m.message.includes("收到手机投屏"))).toHaveLength(1);
+
+      // Media state must survive cached replay.
+      await fireEvent.click(screen.getByRole("button", { name: "设备" }));
+      expect((await screen.findByTestId("device-media-bar")).textContent).toContain("Keep Alive Song");
+
+      // Diagnostics SSE stream must contain only ONE "全量快照已加载" entry (no replay duplicates).
+      await fireEvent.click(screen.getByRole("button", { name: "诊断" }));
+      await fireEvent.click(await screen.findByRole("tab", { name: /实时事件流/ }));
+      await waitFor(() => expect(screen.getAllByText(/全量快照已加载/)).toHaveLength(1));
+
+      // offline -> live transition forces offers, remoteSession, and section hydration.
+      const beforeReconnect = t.calls.length;
+      t.setLinkState("offline");
+      t.setLinkState("live");
+      await waitFor(() => {
+        const after = t.calls.slice(beforeReconnect);
+        expect(after.some((c) => c.path === "/api/v1/offers")).toBe(true);
+        expect(after.some((c) => c.path === "/api/v1/remote/session")).toBe(true);
+        expect(after.some((c) => c.path === "/api/v1/settings")).toBe(true);
+      });
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
+  it("PairingModal & Devices support pasting tetherly://pair?... URIs and PairingModal clears expired PIN/QR at 0s", async () => {
+    vi.useFakeTimers();
+    try {
+      let failFirst = true;
+      const t = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/pairing/pin") {
+          return {
+            pin: "77889900",
+            expires_in_secs: 2,
+            pair_uri: "tetherly://pair?addrs=10.0.0.1&port=45717&pin=77889900&relay_token=secret_tok",
+          };
+        }
+        if (method === "POST" && path === "/api/v1/pairing/dial") {
+          const req = body as { addr?: string | null };
+          if (failFirst && req.addr === "10.0.0.1:45718") {
+            failFirst = false;
+            throw new ApiError(502, "dial_failed", "first addr unreachable");
+          }
+          return { ok: true };
+        }
+        return { ok: true };
+      });
+
+      const pState = initialPairing();
+      pState.pairing = { pin_active: true, pin_expires_in_secs: 2 };
+      const modalView = render(PairingModal, {
+        props: {
+          open: true,
+          initialTab: "scan",
+          devices: initialDevices(),
+          pairing: pState,
+          link: "live",
+          api: new Api(t),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(screen.getByTestId("pairing-modal-pin").textContent).toContain("77889900");
+      expect(screen.getByTestId("pairing-modal-qr")).toBeTruthy();
+
+      // Countdown reaching 0 clears PIN and QR immediately.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(screen.queryByTestId("pairing-modal-pin")).toBeNull();
+      expect(screen.queryByTestId("pairing-modal-qr")).toBeNull();
+
+      // Switch to dial tab and paste tetherly://pair?... URI -> auto-fills primary target + PIN and falls back across candidates.
+      await fireEvent.click(screen.getByRole("radio", { name: /主动连接/ }));
+      const targetInput = screen.getByLabelText("弹窗对端地址或设备 ID") as HTMLInputElement;
+      const pinInput = screen.getByLabelText("弹窗配对 PIN 码") as HTMLInputElement;
+      await fireEvent.input(targetInput, {
+        target: { value: "tetherly://pair?addrs=10.0.0.1,10.0.0.2&port=45718&pin=99887766&name=OfficeMac&device_id=dev-1" },
+      });
+      expect(targetInput.value).toBe("10.0.0.1:45718");
+      expect(pinInput.value).toBe("99887766");
+      await fireEvent.click(screen.getByRole("button", { name: "发起配对连接" }));
+      await vi.advanceTimersByTimeAsync(20);
+      const modalDials = t.calls.filter((c) => c.path === "/api/v1/pairing/dial").map((c) => c.body);
+      expect(modalDials).toEqual([
+        { addr: "10.0.0.1:45718", peer: null, pin: "99887766" },
+        { addr: "10.0.0.2:45718", peer: null, pin: "99887766" },
+      ]);
+      modalView.unmount();
+
+      // Devices page dial form also supports pasting tetherly://pair?... URI directly.
+      const devView = render(Devices, { props: { list: [], api: new Api(t) } });
+      const devTarget = screen.getByLabelText("对端地址或设备 ID") as HTMLInputElement;
+      const devPin = screen.getByLabelText("配对 PIN 码") as HTMLInputElement;
+      await fireEvent.input(devTarget, {
+        target: { value: "tetherly://pair?addrs=192.168.50.9&port=45719&pin=12344321" },
+      });
+      expect(devTarget.value).toBe("192.168.50.9:45719");
+      expect(devPin.value).toBe("12344321");
+      await fireEvent.click(screen.getByRole("button", { name: "配对连接" }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(t.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/pairing/dial",
+        body: { addr: "192.168.50.9:45719", peer: null, pin: "12344321" },
+      });
+      devView.unmount();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -323,11 +323,16 @@ export class TauriTransport implements Transport {
     };
 
     registerListen("tetherly://event", (e) => {
-      // Rust forwards the WireEvent `{seq, type, data}`; the SPA's
+      // Rust forwards the WireEvent `{seq, type, data, replay?}`; the SPA's
       // ServerEvent names the cursor `id` (what `lastSeq` is fed from).
-      const ev = e.payload as { seq?: unknown; type?: unknown; data?: unknown } | null;
+      const ev = e.payload as { seq?: unknown; type?: unknown; data?: unknown; replay?: unknown } | null;
       if (!ev || typeof ev !== "object" || typeof ev.seq !== "number" || typeof ev.type !== "string") return;
-      const sev: ServerEvent = { id: ev.seq, type: ev.type, data: unwrapEventData(ev.type, ev.data) };
+      const sev: ServerEvent = {
+        id: ev.seq,
+        type: ev.type,
+        data: unwrapEventData(ev.type, ev.data),
+        ...(ev.replay === true ? { replay: true } : {}),
+      };
       on(sev);
     });
     registerListen("tetherly://link", (e) => {
